@@ -1,0 +1,730 @@
+     1→/**
+     2→ * Fouryam — procedural sky + lighting
+     3→ * -----------------------------------
+     4→ * A single Sky object owns:
+     5→ *   - The Three.js Sky shader sphere (atmosphere scattering)
+     6→ *   - A DirectionalLight that doubles as the sun (with shadows)
+     7→ *   - A HemisphereLight for sky/ground bounce
+     8→ *   - An AmbientLight for subtle fill
+     9→ *   - A fog colour that tracks the sky so the horizon always blends smoothly
+    10→ *   - A procedural star field (instanced Points, per-instance twinkle phase)
+    11→ *   - A moon disc (sprite) that mirrors the sun's azimuth at the opposite phase
+    12→ *   - God-ray sprites at low sun angles (dawn/dusk) — cheap volumetric approx
+    13→ *
+    14→ * The day/night cycle is parameterised by a 0..1 "timeOfDay" value:
+    15→ *   0.00 → midnight
+    16→ *   0.25 → sunrise (east horizon)
+    17→ *   0.50 → noon (overhead)
+    18→ *   0.75 → sunset (west horizon)
+    19→ *   1.00 → back to midnight
+    20→ *
+    21→ * Cycle length is intentionally long (10 minutes) so the world feels
+    22→ * meditative rather than rushed.
+    23→ *
+    24→ * Visual upgrade notes (Pass 2a):
+    25→ *   - computeColors() now uses 5 colour stops instead of 3: deep night,
+    26→ *     blue twilight, green-gold horizon band right at sunrise/sunset,
+    27→ *     golden hour, full day. The existing smoothstep architecture is
+    28→ *     unchanged — we just feed it richer keyframes.
+    29→ *   - Stars: 800 instanced points with per-instance twinkle phase, only
+    30→ *     visible when sun is below horizon. 1 extra draw call, zero per-frame
+    31→ *     allocation (twinkle is driven by a single time uniform modulated by
+    32→ *     a per-instance phase attribute).
+    33→ *   - Moon: a single sprite that orbits opposite the sun. Cheap.
+    34→ *   - God rays: 3 additive sprites fanned around the sun direction,
+    35→ *     faded in/out based on sun elevation. ~3 extra draw calls at dawn/dusk
+    36→ *     only.
+    37→ */
+    38→
+    39→import * as THREE from 'three';
+    40→import { Sky as SkyImpl } from 'three/examples/jsm/objects/Sky.js';
+    41→import { lerp, smoothstep } from './Utils';
+    42→
+    43→export const DAY_LENGTH_SECONDS = 600; // 10 minutes per full cycle
+    44→
+    45→interface SkyColors {
+    46→  sunIntensity: number;
+    47→  moonIntensity: number;
+    48→  ambient: number;
+    49→  hemiSky: THREE.Color;
+    50→  hemiGround: THREE.Color;
+    51→  fog: THREE.Color;
+    52→  background: THREE.Color;
+    53→}
+    54→
+    55→const STAR_COUNT = 800;
+    56→const GOD_RAY_COUNT = 5;
+    57→
+    58→export class Sky {
+    59→  readonly group = new THREE.Group();
+    60→  readonly sun: THREE.DirectionalLight;
+    61→  readonly hemi: THREE.HemisphereLight;
+    62→  readonly ambient: THREE.AmbientLight;
+    63→  readonly skyMesh: SkyImpl;
+    64→
+    65→  /** The current sun direction (unit vector), updated every frame. */
+    66→  private sunDir = new THREE.Vector3(0, 1, 0);
+    67→  private moonDir = new THREE.Vector3(0, -1, 0);
+    68→  private sunSphere: THREE.Vector3 = new THREE.Vector3();
+    69→
+    70→  // --- Stars -------------------------------------------------------------
+    71→  private stars?: THREE.Points;
+    72→  private starMat?: THREE.ShaderMaterial;
+    73→  private starPhaseAttr?: THREE.BufferAttribute;
+    74→
+    75→  // --- Moon --------------------------------------------------------------
+    76→  private moon?: THREE.Sprite;
+    77→  private moonMat?: THREE.SpriteMaterial;
+    78→
+    79→  // --- Sun disc (Pass 3, Directive III: fix the "stray light" bug) -------
+    80→  // The Sky shader produces atmospheric mie-scattering glow around sunPosition
+    81→  // but renders no visible sun DISC. Without a disc, the glow reads as an
+    82→  // unexplained bright spot ("stray light in the middle of the map").
+    83→  // This sprite gives the glow an identifiable source — the player sees a
+    84→  // sun, not an artifact. Gated by sun elevation (only visible when the sun
+    85→  // is above the horizon), and colour/intensity track the day/night cycle.
+    86→  private sunDisc?: THREE.Sprite;
+    87→  private sunDiscMat?: THREE.SpriteMaterial;
+    88→
+    89→  // --- God rays ----------------------------------------------------------
+    90→  private godRays?: THREE.Group;
+    91→  private godRaySprites: THREE.Sprite[] = [];
+    92→  private godRayMat?: THREE.SpriteMaterial;
+    93→
+    94→  // Reusable temporaries (zero per-frame allocation)
+    95→  private _hemiSkyColor = new THREE.Color();
+    96→  private _hemiGroundColor = new THREE.Color();
+    97→  private _fogColor = new THREE.Color();
+    98→  private _bgColor = new THREE.Color();
+    99→
+   100→  constructor() {
+   101→    // Sky dome -------------------------------------------------------------
+   102→    this.skyMesh = new SkyImpl();
+   103→    this.skyMesh.scale.setScalar(8000);
+   104→    const skyU = this.skyMesh.material.uniforms;
+   105→    skyU.turbidity.value = 0.5;
+   106→    // Rayleigh: LOW (0.3) so the Sky shader's HDR output at the horizon
+   107→    // doesn't clip to white after tone mapping. Higher values produce a
+   108→    // white "light strip" at the horizon. 0.3 gives a deep blue sky that
+   109→    // transitions smoothly to a lighter blue at the horizon without clipping.
+   110→    skyU.rayleigh.value = 0.3;
+   111→    // Mie scattering: ZERO. Mie creates a bright glow around the sun that
+   112→    // reads as a "white light strip on the horizon." With mie=0, the sky
+   113→    // is a clean blue gradient — the sun disc sprite provides the visual sun.
+   114→    skyU.mieCoefficient.value = 0.0;
+   115→    skyU.mieDirectionalG.value = 0.0;
+   116→    this.group.add(this.skyMesh);
+   117→
+   118→    // CRITICAL: the Sky dome must NOT be affected by fog. The Sky dome IS
+   119→    // the sky — if fog applies to it, the entire sky becomes a flat fog
+   120→    // colour instead of a blue gradient. This was the root cause of the
+   121→    // "horizon is just a whitish light like a fog" complaint.
+   122→    (this.skyMesh.material as THREE.ShaderMaterial).fog = false;
+   123→
+   124→    // Sun (directional) ----------------------------------------------------
+   125→    this.sun = new THREE.DirectionalLight(0xfff3d6, 2.0);
+   126→    this.sun.castShadow = true;
+   127→    this.sun.shadow.mapSize.set(4096, 4096);
+   128→    this.sun.shadow.camera.near = 1;
+   129→    this.sun.shadow.camera.far = 200;
+   130→    const s = 80;
+   131→    this.sun.shadow.camera.left = -s;
+   132→    this.sun.shadow.camera.right = s;
+   133→    this.sun.shadow.camera.top = s;
+   134→    this.sun.shadow.camera.bottom = -s;
+   135→    // Directive VII: shadow stability fix. The flicker/pop was caused by
+   136→    // two compounding issues:
+   137→    // 1. Normal bias too low for organic displaced terrain — shadow acne
+   138→    //    on curved surfaces. Increased from 0.015 to 0.03.
+   139→    // 2. No texel snapping — the shadow camera frustum follows the player
+   140→    //    every frame, causing sub-texel shifts that produce shimmering at
+   141→    //    shadow edges. Fixed by snapping the light position to the shadow
+   142→    //    map's texel grid in update().
+   143→    this.sun.shadow.bias = -0.0003;
+   144→    this.sun.shadow.normalBias = 0.03;
+   145→    this.group.add(this.sun);
+   146→    this.group.add(this.sun.target);
+   147→
+   148→    // Hemisphere fill ------------------------------------------------------
+   149→    this.hemi = new THREE.HemisphereLight(0xbfd4ff, 0x4a6238, 0.55);
+   150→    this.group.add(this.hemi);
+   151→
+   152→    // Subtle ambient so shadows are never pure black ----------------------
+   153→    // Directive VII: ambient light should be sky-bounce (cool blue), not
+   154→    // flat white. Real ambient is scattered sky light — always cooler
+   155→    // and more desaturated than the direct sun.
+   156→    this.ambient = new THREE.AmbientLight(0x8090b0, 0.18);
+   157→    this.group.add(this.ambient);
+   158→
+   159→    // --- Visual sophistication layers (Pass 2a) ---------------------------
+   160→    // All of these are created up-front but their visibility is gated by
+   161→    // sun elevation each frame, so they cost nothing during full day.
+   162→    this.createSunDisc();
+   163→    this.createStars();
+   164→    this.createMoon();
+   165→    this.createGodRays();
+   166→  }
+   167→
+   168→  /* ------------------------------------------------------------------ *
+   169→   * Sun disc (Pass 3, Directive III: the "stray light" fix)            *
+   170→   *                                                                    *
+   171→   * The Sky shader's mie scattering produces a bright glow around the  *
+   172→   * sun position, but no actual visible disc. Without a disc, the glow *
+   173→   * reads as an unexplained bright spot. This sprite renders a soft    *
+   174→   * radial-gradient sun disc at the sun's position so the glow has an  *
+   175→   * identifiable source. The disc is slightly larger than the glow's   *
+   176→   * clipped core, with a warm colour that tracks the day/night cycle.  *
+   177→   * Cost: 1 sprite, 1 draw call, only visible when sun is above        *
+   178→   * horizon. Additive blending so it merges with the sky shader's glow.*
+   179→   * ------------------------------------------------------------------ */
+   180→
+   181→  private createSunDisc() {
+   182→    const canvas = document.createElement('canvas');
+   183→    canvas.width = 256;
+   184→    canvas.height = 256;
+   185→    const ctx = canvas.getContext('2d')!;
+   186→    // The sun disc must render as a SOLID, OPAQUE, WARM object on top of
+   187→    // the sky glow. The sky shader's mie scattering produces a near-white
+   188→    // glow at the sun position; we need to REPLACE those white pixels with
+   189→    // a warm sun disc, not add to them. So: opaque warm core, soft halo.
+   190→    // Outer halo (semi-transparent warm)
+   191→    const halo = ctx.createRadialGradient(128, 128, 20, 128, 128, 128);
+   192→    halo.addColorStop(0, 'rgba(255, 220, 150, 1.0)');
+   193→    halo.addColorStop(0.3, 'rgba(255, 205, 120, 0.7)');
+   194→    halo.addColorStop(0.6, 'rgba(255, 190, 100, 0.25)');
+   195→    halo.addColorStop(1, 'rgba(255, 180, 90, 0.0)');
+   196→    ctx.fillStyle = halo;
+   197→    ctx.fillRect(0, 0, 256, 256);
+   198→    // Opaque warm core — this REPLACES the sky glow with a visible sun
+   199→    const core = ctx.createRadialGradient(128, 128, 5, 128, 128, 50);
+   200→    core.addColorStop(0, 'rgba(255, 252, 235, 1.0)');
+   201→    core.addColorStop(0.3, 'rgba(255, 245, 200, 1.0)');
+   202→    core.addColorStop(0.6, 'rgba(255, 230, 160, 1.0)');
+   203→    core.addColorStop(0.85, 'rgba(255, 215, 130, 0.95)');
+   204→    core.addColorStop(1, 'rgba(255, 200, 110, 0.0)');
+   205→    ctx.fillStyle = core;
+   206→    ctx.fillRect(0, 0, 256, 256);
+   207→    const tex = new THREE.CanvasTexture(canvas);
+   208→    tex.colorSpace = THREE.SRGBColorSpace;
+   209→
+   210→    this.sunDiscMat = new THREE.SpriteMaterial({
+   211→      map: tex,
+   212→      transparent: true,
+   213→      depthWrite: false,
+   214→      depthTest: false,
+   215→      // NormalBlending: the disc's opaque core REPLACES the sky pixels
+   216→      // with warm sun color. This is the only blending mode that works
+   217→      // against a clipped-white sky glow.
+   218→      blending: THREE.NormalBlending,
+   219→      opacity: 0,
+   220→      toneMapped: false,
+   221→    });
+   222→    this.sunDisc = new THREE.Sprite(this.sunDiscMat);
+   223→    this.sunDisc.scale.setScalar(14);
+   224→    this.sunDisc.renderOrder = 10;
+   225→    this.sunDisc.visible = false;
+   226→    this.group.add(this.sunDisc);
+   227→  }
+   228→
+   229→  /* ------------------------------------------------------------------ *
+   230→   * Star field                                                          *
+   231→   * ------------------------------------------------------------------ */
+   232→
+   233→  private createStars() {
+   234→    // Deterministic star positions so the sky doesn't shimmer between frames.
+   235→    // We use a simple LCG (no need for the full SimplexNoise here).
+   236→    let seed = 0x9e3779b9;
+   237→    const rng = () => {
+   238→      seed = (Math.imul(seed ^ (seed >>> 15), 0x85ebca6b)) >>> 0;
+   239→      return seed / 4294967296;
+   240→    };
+   241→
+   242→    const positions = new Float32Array(STAR_COUNT * 3);
+   243→    const phases = new Float32Array(STAR_COUNT);
+   244→    const sizes = new Float32Array(STAR_COUNT);
+   245→    for (let i = 0; i < STAR_COUNT; i++) {
+   246→      // Distribute stars on the upper hemisphere of a sphere
+   247→      // (so they're never below the horizon where the ground would hide them anyway)
+   248→      const theta = rng() * Math.PI * 2;
+   249→      const phi = Math.acos(rng()); // 0..π/2 → upper hemisphere
+   250→      const r = 4000;
+   251→      positions[i * 3 + 0] = Math.sin(phi) * Math.cos(theta) * r;
+   252→      positions[i * 3 + 1] = Math.cos(phi) * r;
+   253→      positions[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r;
+   254→      phases[i] = rng() * Math.PI * 2;
+   255→      sizes[i] = 0.5 + rng() * 1.8;
+   256→    }
+   257→
+   258→    const geo = new THREE.BufferGeometry();
+   259→    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+   260→    this.starPhaseAttr = new THREE.BufferAttribute(phases, 1);
+   261→    geo.setAttribute('phase', this.starPhaseAttr);
+   262→    geo.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+   263→
+   264→    // Custom shader so we get per-instance twinkle + per-instance size,
+   265→    // both driven by attributes (no per-frame CPU update of the points).
+   266→    this.starMat = new THREE.ShaderMaterial({
+   267→      uniforms: {
+   268→        uTime: { value: 0 },
+   269→        uOpacity: { value: 0 },
+   270→        uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+   271→      },
+   272→      vertexShader: /* glsl */ `
+   273→        attribute float phase;
+   274→        attribute float size;
+   275→        uniform float uTime;
+   276→        uniform float uPixelRatio;
+   277→        varying float vTwinkle;
+   278→        void main() {
+   279→          // Twinkle: sine of (time + per-instance phase). Range ~0.4..1.0
+   280→          // so stars never fully blink out — just shimmer.
+   281→          vTwinkle = 0.7 + 0.3 * sin(uTime * 2.0 + phase);
+   282→          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+   283→          gl_PointSize = size * uPixelRatio * (300.0 / -mvPosition.z);
+   284→          gl_Position = projectionMatrix * mvPosition;
+   285→        }
+   286→      `,
+   287→      fragmentShader: /* glsl */ `
+   288→        varying float vTwinkle;
+   289→        uniform float uOpacity;
+   290→        void main() {
+   291→          // Soft circular point — distance from center
+   292→          vec2 c = gl_PointCoord - 0.5;
+   293→          float d = length(c);
+   294→          if (d > 0.5) discard;
+   295→          float alpha = smoothstep(0.5, 0.1, d) * vTwinkle * uOpacity;
+   296→          // Warm white with a hint of blue — feels like real starlight
+   297→          gl_FragColor = vec4(vec3(1.0, 0.98, 0.92), alpha);
+   298→        }
+   299→      `,
+   300→      transparent: true,
+   301→      depthWrite: false,
+   302→      depthTest: false, // stars are at 4000 units, sky dome at 8000 — always behind everything
+   303→      blending: THREE.AdditiveBlending,
+   304→    });
+   305→
+   306→    this.stars = new THREE.Points(geo, this.starMat);
+   307→    this.stars.frustumCulled = false;
+   308→    this.stars.visible = false; // gated by sun elevation in update()
+   309→    this.group.add(this.stars);
+   310→  }
+   311→
+   312→  /* ------------------------------------------------------------------ *
+   313→   * Moon disc                                                           *
+   314→   * ------------------------------------------------------------------ */
+   315→
+   316→  private createMoon() {
+   317→    // Procedural moon texture: a soft white disc with a faint halo and
+   318→    // a few darker "mare" patches. Drawn to a 128x128 canvas, uploaded
+   319→    // once, reused forever.
+   320→    const canvas = document.createElement('canvas');
+   321→    canvas.width = 128;
+   322→    canvas.height = 128;
+   323→    const ctx = canvas.getContext('2d')!;
+   324→    // Halo
+   325→    const halo = ctx.createRadialGradient(64, 64, 30, 64, 64, 64);
+   326→    halo.addColorStop(0, 'rgba(255, 250, 235, 0.0)');
+   327→    halo.addColorStop(0.6, 'rgba(255, 250, 235, 0.15)');
+   328→    halo.addColorStop(1, 'rgba(255, 250, 235, 0.0)');
+   329→    ctx.fillStyle = halo;
+   330→    ctx.fillRect(0, 0, 128, 128);
+   331→    // Disc
+   332→    const disc = ctx.createRadialGradient(58, 58, 8, 64, 64, 32);
+   333→    disc.addColorStop(0, 'rgba(255, 252, 240, 1.0)');
+   334→    disc.addColorStop(0.7, 'rgba(245, 240, 225, 0.95)');
+   335→    disc.addColorStop(1, 'rgba(220, 215, 200, 0.85)');
+   336→    ctx.fillStyle = disc;
+   337→    ctx.beginPath();
+   338→    ctx.arc(64, 64, 32, 0, Math.PI * 2);
+   339→    ctx.fill();
+   340→    // Mare (dark patches) — seeded so the moon looks the same every night
+   341→    let s = 12345;
+   342→    const rng = () => { s = (Math.imul(s ^ (s >>> 15), 0x85ebca6b)) >>> 0; return s / 4294967296; };
+   343→    ctx.fillStyle = 'rgba(180, 175, 165, 0.35)';
+   344→    for (let i = 0; i < 5; i++) {
+   345→      const px = 64 + (rng() - 0.5) * 40;
+   346→      const py = 64 + (rng() - 0.5) * 40;
+   347→      const pr = 4 + rng() * 8;
+   348→      ctx.beginPath();
+   349→      ctx.arc(px, py, pr, 0, Math.PI * 2);
+   350→      ctx.fill();
+   351→    }
+   352→    const tex = new THREE.CanvasTexture(canvas);
+   353→    tex.colorSpace = THREE.SRGBColorSpace;
+   354→
+   355→    this.moonMat = new THREE.SpriteMaterial({
+   356→      map: tex,
+   357→      transparent: true,
+   358→      depthWrite: false,
+   359→      depthTest: false,
+   360→      blending: THREE.AdditiveBlending,
+   361→      opacity: 0,
+   362→    });
+   363→    this.moon = new THREE.Sprite(this.moonMat);
+   364→    this.moon.scale.setScalar(60);
+   365→    this.moon.visible = false;
+   366→    this.group.add(this.moon);
+   367→  }
+   368→
+   369→  /* ------------------------------------------------------------------ *
+   370→   * God rays (sprite-based volumetric approximation)                    *
+   371→   * ------------------------------------------------------------------ */
+   372→
+   373→  private createGodRays() {
+   374→    // Procedural god-ray texture: a soft vertical streak, brighter at the
+   375→    // base, fading to transparent at the tip. We'll fan several of these
+   376→    // around the sun direction at dawn/dusk.
+   377→    const canvas = document.createElement('canvas');
+   378→    canvas.width = 64;
+   379→    canvas.height = 256;
+   380→    const ctx = canvas.getContext('2d')!;
+   381→    const grad = ctx.createLinearGradient(0, 256, 0, 0);
+   382→    grad.addColorStop(0, 'rgba(255, 230, 170, 0.55)');
+   383→    grad.addColorStop(0.4, 'rgba(255, 220, 150, 0.25)');
+   384→    grad.addColorStop(1, 'rgba(255, 210, 140, 0.0)');
+   385→    ctx.fillStyle = grad;
+   386→    ctx.fillRect(0, 0, 64, 256);
+   387→    // Soften horizontally
+   388→    const hgrad = ctx.createLinearGradient(0, 0, 64, 0);
+   389→    hgrad.addColorStop(0, 'rgba(0,0,0,1)');
+   390→    hgrad.addColorStop(0.5, 'rgba(0,0,0,0)');
+   391→    hgrad.addColorStop(1, 'rgba(0,0,0,1)');
+   392→    ctx.globalCompositeOperation = 'destination-in';
+   393→    ctx.fillStyle = hgrad;
+   394→    ctx.fillRect(0, 0, 64, 256);
+   395→    const tex = new THREE.CanvasTexture(canvas);
+   396→    tex.colorSpace = THREE.SRGBColorSpace;
+   397→
+   398→    this.godRayMat = new THREE.SpriteMaterial({
+   399→      map: tex,
+   400→      transparent: true,
+   401→      depthWrite: false,
+   402→      depthTest: false,
+   403→      blending: THREE.AdditiveBlending,
+   404→      opacity: 0,
+   405→      rotation: 0,
+   406→    });
+   407→
+   408→    this.godRays = new THREE.Group();
+   409→    for (let i = 0; i < GOD_RAY_COUNT; i++) {
+   410→      const mat = this.godRayMat.clone();
+   411→      const sprite = new THREE.Sprite(mat);
+   412→      sprite.scale.set(40, 160, 1);
+   413→      sprite.visible = false;
+   414→      this.godRaySprites.push(sprite);
+   415→      this.godRays.add(sprite);
+   416→    }
+   417→    this.group.add(this.godRays);
+   418→  }
+   419→
+   420→  /* ------------------------------------------------------------------ *
+   421→   * Per-frame update                                                    *
+   422→   * ------------------------------------------------------------------ */
+   423→
+   424→  /**
+   425→   * Advance the day/night cycle.
+   426→   * @param timeOfDay 0..1 (one full day)
+   427→   * @param cameraPos current camera position (sky dome + sun follow player)
+   428→   * @param scene the scene (for fog colour)
+   429→   * @param opts optional feature toggles (default all true)
+   430→   */
+   431→  update(
+   432→    timeOfDay: number,
+   433→    cameraPos: THREE.Vector3,
+   434→    scene: THREE.Scene,
+   435→    opts: { stars: boolean; godRays: boolean } = { stars: true, godRays: true },
+   436→    dt: number = 0.016,
+   437→  ) {
+   438→    // Sun orbit: the sun travels in a full circle around the sky.
+   439→    // The sun rises in the east, arcs overhead at noon, sets in the west,
+   440→    // and goes below the horizon at night. The orbit is a TRUE circle —
+   441→    // both X and Z vary sinusoidally so the sun actually circles the
+   442→    // player, rather than oscillating on an arc to one side.
+   443→    //
+   444→    // timeOfDay mapping:
+   445→    //   0.00 → midnight (sun directly below, -Y)
+   446→    //   0.25 → sunrise (sun at east horizon, +X, y≈0)
+   447→    //   0.50 → noon (sun overhead, +Y)
+   448→    //   0.75 → sunset (sun at west horizon, -X, y≈0)
+   449→    const angle = timeOfDay * Math.PI * 2 - Math.PI / 2;
+   450→    const sunHeight = Math.sin(angle); // -1..1 (elevation)
+   451→    // True circular orbit: X and Z both vary. The sun circles around the
+   452→    // Y axis. Z uses a cosine at a different phase so the orbit isn't
+   453→    // aligned with a single cardinal axis — this means shadows sweep in
+   454→    // a natural arc across the ground rather than only along one direction.
+   455→    const sunAzimuthX = Math.cos(angle);           // east-west
+   456→    const sunAzimuthZ = Math.cos(angle + 1.1) * 0.7; // north-south tilt
+   457→
+   458→    // Position the sun far away along its direction (full 3D orbit)
+   459→    this.sunDir.set(sunAzimuthX, sunHeight, sunAzimuthZ).normalize();
+   460→
+   461→    // Moon direction is opposite the sun (so it's overhead at midnight)
+   462→    this.moonDir.set(-sunAzimuthX, -sunHeight, -sunAzimuthZ).normalize();
+   463→
+   464→    const dist = 100;
+   465→    this.sunSphere.copy(this.sunDir).multiplyScalar(dist).add(cameraPos);
+   466→
+   467→    // Drive sky shader
+   468→    const skyU = this.skyMesh.material.uniforms;
+   469→    skyU.sunPosition.value.copy(this.sunDir);
+   470→    skyU.up.value.set(0, 1, 0);
+   471→
+   472→    // Move the sun light to follow the player so shadows stay crisp.
+   473→    // Directive VII: TEXEL SNAPPING — snap the light position to the
+   474→    // shadow map's texel grid so the shadow doesn't re-sample at
+   475→    // sub-texel offsets every frame (the root cause of shadow shimmer).
+   476→    const shadowMapSize = this.sun.shadow.mapSize.width;
+   477→    const shadowFrustumSize = 160; // left=-80, right=80 → width=160
+   478→    const texelSize = shadowFrustumSize / shadowMapSize;
+   479→    this.sun.position.set(
+   480→      Math.round(this.sunSphere.x / texelSize) * texelSize,
+   481→      this.sunSphere.y,
+   482→      Math.round(this.sunSphere.z / texelSize) * texelSize,
+   483→    );
+   484→    this.sun.target.position.set(
+   485→      Math.round(cameraPos.x / texelSize) * texelSize,
+   486→      cameraPos.y,
+   487→      Math.round(cameraPos.z / texelSize) * texelSize,
+   488→    );
+   489→
+   490→    // Move sky dome to follow player so it never feels "ending"
+   491→    this.skyMesh.position.copy(cameraPos);
+   492→
+   493→    // Compute blended lighting parameters based on sun height
+   494→    const colors = this.computeColors(sunHeight);
+   495→    this.sun.intensity = colors.sunIntensity;
+   496→    // Reduce ambient and hemi so the directional SUN is the dominant light
+   497→    // source, not a flat all-around fill. The prior values (ambient 0.30,
+   498→    // hemi 0.65) washed out the directional light, making the scene look
+   499→    // like it had "light all around instead of one single sun source."
+   500→    this.ambient.intensity = colors.ambient * 0.7;
+   501→    // Directive VII: ambient color tracks the sky color (sky-bounce),
+   502→    // not a static white. At day: cool blue. At golden hour: warmed.
+   503→    // At night: deep blue.
+   504→    this.ambient.color.copy(colors.hemiSky).multiplyScalar(0.5);
+   505→    this.hemi.intensity = (0.25 + 0.30 * smoothstep(-0.1, 0.3, sunHeight)); // slightly more fill
+   506→    this.hemi.color.copy(colors.hemiSky);
+   507→    this.hemi.groundColor.copy(colors.hemiGround);
+   508→
+   509→    // Directive VII: sun color temperature fix. The prior color curve used
+   510→    // a linear lerp that produced artificial-looking hues. Real sunlight
+   511→    // follows a blackbody-like curve: neutral white (~5500K) at noon,
+   512→    // warming non-linearly as it approaches the horizon (~2500K at
+   513→    // golden hour, ~1800K at sunrise/sunset). The R channel stays at 1.0
+   514→    // (saturated), G drops faster than B, and the curve steepens near
+   515→    // the horizon (non-linear, not a straight lerp).
+   516→    //
+   517→    // Color temperature → RGB approximation (Tanner Helland's method,
+   518→    // simplified for the 1800K–6500K range):
+   519→    //   6500K (noon):  R=1.00 G=0.96 B=0.92  (neutral white)
+   520→    //   4000K:         R=1.00 G=0.86 B=0.65  (warm white)
+   521→    //   3000K:         R=1.00 G=0.72 B=0.45  (golden hour)
+   522→    //   2000K:         R=1.00 G=0.52 B=0.25  (deep orange)
+   523→    //
+   524→    // We map sunHeight (0=horizon, 1=zenith) to a temperature curve
+   525→    // that steepens near the horizon (real atmospheric scattering
+   526→    // accelerates color shift at low angles).
+   527→    const sunAngle = Math.max(0, sunHeight); // clamp negative (night)
+   528→    const tempFactor = Math.pow(sunAngle, 0.5); // sqrt curve = steeper near horizon
+   529→    const golden = (1 - smoothstep(0.05, 0.45, sunHeight)) * smoothstep(-0.25, -0.02, sunHeight);
+   530→    this.sun.color.setRGB(
+   531→      1.0,
+   532→      lerp(0.52, 0.96, tempFactor) + golden * 0.08,
+   533→      lerp(0.25, 0.92, tempFactor) + golden * 0.03,
+   534→    );
+   535→
+   536→    // Fog tracks the sky horizon colour so distant terrain fades naturally.
+   537→    // BUT the scene background should NOT be a flat colour — the Sky dome
+   538→    // mesh provides the actual sky gradient (blue zenith → lighter horizon).
+   539→    // Setting scene.background to a flat colour was making the entire sky
+   540→    // read as a flat white/blue wall instead of a gradient. Now we leave
+   541→    // the background null and let the Sky dome be the visible sky.
+   542→    if (scene.fog instanceof THREE.FogExp2) {
+   543→      scene.fog.color.copy(colors.fog);
+   544→    }
+   545→    // Don't override the background — the Sky dome mesh IS the background.
+   546→    // scene.background = colors.background;  // <-- removed
+   547→
+   548→    // --- Sun disc (Pass 3, Directive III: the "stray light" fix) --------
+   549→    // Visible whenever the sun is above the horizon. Fades in/out around
+   550→    // the horizon line so it doesn't pop. Positioned far along the sun
+   551→    // direction so it sits "in" the sky dome. Colour tracks the sun
+   552→    // light's warm-at-low-angles behaviour. Size scales slightly with
+   553→    // sun height — smaller at noon (overhead, harsh), larger at horizon
+   554→    // (atmospheric scattering spread).
+   555→    if (this.sunDisc && this.sunDiscMat) {
+   556→      const sunDiscOpacity = smoothstep(-0.02, 0.06, sunHeight);
+   557→      this.sunDisc.visible = sunDiscOpacity > 0.001;
+   558→      this.sunDiscMat.opacity = sunDiscOpacity;
+   559→      if (this.sunDisc.visible) {
+   560→        // Position the disc at the sun's direction, far enough to be
+   561→        // "in" the sky but closer than the sky dome (8000) so it renders
+   562→        // in front of the sky shader's glow.
+   563→        const discDist = 2000;
+   564→        this.sunDisc.position.copy(this.sunDir).multiplyScalar(discDist).add(cameraPos);
+   565→        // Size: REALISTIC. The real sun is ~0.5° across. At 2000 units
+   566→        // distance, that's about 17 units diameter. We use a small scale
+   567→        // so the sun reads as a distant celestial object, not a huge
+   568→        // glowing blob that mashes with the horizon. Slightly larger at
+   569→        // the horizon (atmospheric spread) but always clearly "the sun."
+   570→        const sizeFactor = lerp(1.3, 0.8, smoothstep(0.05, 0.5, sunHeight));
+   571→        this.sunDisc.scale.setScalar(14 * sizeFactor);
+   572→        // Tint the disc to match the sun light's warm-at-horizon colour.
+   573→        this.sunDiscMat.color.copy(this.sun.color);
+   574→      }
+   575→    }
+   576→
+   577→    // --- Stars ----------------------------------------------------------
+   578→    if (this.stars && this.starMat) {
+   579→      // Visible from dusk through dawn: fade in as sun drops below ~-0.05,
+   580→      // fade out as it rises above ~-0.02.
+   581→      const starOpacity = smoothstep(-0.15, -0.25, sunHeight) * 0.9;
+   582→      // Actually we want stars visible when sunHeight is LOW (negative).
+   583→      // smoothstep(-0.15, -0.25, x) returns 0 when x >= -0.15, 1 when x <= -0.25.
+   584→      // So starOpacity = 1 at deep night, 0 at day. Good.
+   585→      const finalOpacity = opts.stars ? starOpacity : 0;
+   586→      this.stars.visible = finalOpacity > 0.001;
+   587→      this.starMat.uniforms.uOpacity.value = finalOpacity;
+   588→      // Twinkle time — only advances when stars are visible (saves a uniform write)
+   589→      if (this.stars.visible) {
+   590→        this.starMat.uniforms.uTime.value += dt; // frame-rate-independent twinkle
+   591→      }
+   592→      // Sky dome follows player, stars follow sky dome
+   593→      this.stars.position.copy(cameraPos);
+   594→    }
+   595→
+   596→    // --- Moon -----------------------------------------------------------
+   597→    if (this.moon && this.moonMat) {
+   598→      const moonOpacity = opts.stars ? smoothstep(-0.05, -0.20, sunHeight) : 0;
+   599→      this.moon.visible = moonOpacity > 0.001;
+   600→      this.moonMat.opacity = moonOpacity;
+   601→      if (this.moon.visible) {
+   602→        // Position moon far away along moon direction, but only as far as
+   603→        // the sky dome so it sits "in" the sky rather than in front of it.
+   604→        const moonDist = 500;
+   605→        this.moon.position.copy(this.moonDir).multiplyScalar(moonDist).add(cameraPos);
+   606→      }
+   607→    }
+   608→
+   609→    // --- God rays (dawn/dusk only) -------------------------------------
+   610→    if (this.godRays) {
+   611→      // God rays appear when the sun is near the horizon: |sunHeight| < 0.25
+   612→      // and sun is above horizon (so they emanate from the visible sun).
+   613→      const godRayStrength = opts.godRays
+   614→        ? smoothstep(0.25, 0.05, Math.abs(sunHeight)) * smoothstep(-0.05, 0.05, sunHeight)
+   615→        : 0;
+   616→      const visible = godRayStrength > 0.005;
+   617→      this.godRays.visible = visible;
+   618→      if (visible) {
+   619→        // Position the god-ray group at the sun's position, then fan the
+   620→        // sprites around the sun direction.
+   621→        this.godRays.position.copy(this.sunSphere);
+   622→        // Each sprite is rotated to radiate outward from the sun.
+   623→        // We use the sprite's material.rotation to orient each streak.
+   624→        const baseAngle = Math.atan2(this.sunDir.z, this.sunDir.x);
+   625→        for (let i = 0; i < this.godRaySprites.length; i++) {
+   626→          const sprite = this.godRaySprites[i];
+   627→          const spread = (i / (this.godRaySprites.length - 1) - 0.5) * 0.6; // fan ±0.3 rad
+   628→          const rot = baseAngle + spread - Math.PI / 2;
+   629→          (sprite.material as THREE.SpriteMaterial).rotation = rot;
+   630→          (sprite.material as THREE.SpriteMaterial).opacity = godRayStrength * (0.6 + 0.4 * Math.sin(i * 1.7));
+   631→          // Vary scale slightly per sprite for organic feel
+   632→          const scale = 0.8 + 0.4 * Math.sin(i * 2.3);
+   633→          sprite.scale.set(40 * scale, 160 * scale, 1);
+   634→          sprite.visible = true;
+   635→        }
+   636→      } else {
+   637→        for (const sprite of this.godRaySprites) sprite.visible = false;
+   638→      }
+   639→    }
+   640→  }
+   641→
+   642→  /**
+   643→   * Compute blended lighting parameters based on sun height.
+   644→   *
+   645→   * Visual upgrade (Pass 2a): the original 3-stop lerp (night → day → golden)
+   646→   * has been expanded to 5 stops for richer transitions:
+   647→   *   - Deep night (sunHeight ≤ -0.25): near-black with a hint of blue
+   648→   *   - Twilight (-0.25 → -0.05): deep blue band, like the "blue hour"
+   649→   *   - Horizon band (-0.05 → 0.05): green-gold flash right at sunrise/sunset
+   650→   *   - Golden hour (0.05 → 0.45): warm saturated orange
+   651→   *   - Full day (> 0.45): clear blue sky
+   652→   *
+   653→   * The architecture (smoothstep bands) is unchanged; we just feed it
+   654→   * richer keyframes and add a new `twilight` band that was missing.
+   655→   */
+   656→  private computeColors(sunHeight: number): SkyColors {
+   657→    // smoothstep bands give us gentle transitions between phases
+   658→    const day = smoothstep(-0.05, 0.25, sunHeight);       // 0 → 1 around sunrise
+   659→    const night = 1 - smoothstep(-0.15, 0.05, sunHeight);  // 1 → 0 around sunrise
+   660→    const golden = (1 - smoothstep(0.1, 0.5, sunHeight)) * smoothstep(-0.2, 0.0, sunHeight);
+   661→    const twilight = smoothstep(-0.25, -0.15, sunHeight) * (1 - smoothstep(-0.15, -0.02, sunHeight));
+   662→    const horizonFlash = smoothstep(-0.04, 0.0, sunHeight) * (1 - smoothstep(0.0, 0.08, sunHeight));
+   663→
+   664→    const hemiSky = this._hemiSkyColor;
+   665→    hemiSky.setRGB(
+   666→      lerp(0.02, 0.45, day) + golden * 0.30 + twilight * 0.05 + horizonFlash * 0.10,
+   667→      lerp(0.03, 0.65, day) + golden * 0.20 + twilight * 0.08 + horizonFlash * 0.25,
+   668→      lerp(0.10, 0.90, day) + twilight * 0.20,
+   669→    );
+   670→    const hemiGround = this._hemiGroundColor;
+   671→    hemiGround.setRGB(
+   672→      lerp(0.03, 0.30, day) + twilight * 0.02,
+   673→      lerp(0.04, 0.38, day) + twilight * 0.03,
+   674→      lerp(0.08, 0.20, day) + twilight * 0.08,
+   675→    );
+   676→
+   677→    const fog = this._fogColor;
+   678→    fog.setRGB(
+   679→      lerp(0.02, 0.35, day) + golden * 0.20 + twilight * 0.05 + horizonFlash * 0.08,
+   680→      lerp(0.03, 0.52, day) + golden * 0.15 + twilight * 0.06 + horizonFlash * 0.18,
+   681→      lerp(0.08, 0.72, day) + twilight * 0.15,
+   682→    );
+   683→
+   684→    const background = this._bgColor.copy(fog);
+   685→
+   686→    return {
+   687→      sunIntensity: lerp(0.01, 5.0, day) + golden * 0.4,
+   688→      moonIntensity: lerp(0.15, 0.0, day),
+   689→      ambient: lerp(0.05, 0.22, day) + twilight * 0.04,
+   690→      hemiSky,
+   691→      hemiGround,
+   692→      fog,
+   693→      background,
+   694→    };
+   695→  }
+   696→
+   697→  /** Returns the current sun direction (unit vector). Callers must not mutate. */
+   698→  getSunDirection(): THREE.Vector3 {
+   699→    return this.sunDir;
+   700→  }
+   701→
+   702→  /** Returns the current moon direction (unit vector). Callers must not mutate. */
+   703→  getMoonDirection(): THREE.Vector3 {
+   704→    return this.moonDir;
+   705→  }
+   706→
+   707→  /** True when the sun is below the horizon. */
+   708→  isNight(timeOfDay: number): boolean {
+   709→    const angle = timeOfDay * Math.PI * 2 - Math.PI / 2;
+   710→    return Math.sin(angle) < -0.05;
+   711→  }
+   712→
+   713→  /** Dispose GPU resources. */
+   714→  dispose() {
+   715→    this.skyMesh.geometry.dispose();
+   716→    (this.skyMesh.material as THREE.Material).dispose();
+   717→    this.stars?.geometry.dispose();
+   718→    this.starMat?.dispose();
+   719→    this.sunDiscMat?.map?.dispose();
+   720→    this.sunDiscMat?.dispose();
+   721→    this.moonMat?.map?.dispose();
+   722→    this.moonMat?.dispose();
+   723→    this.godRayMat?.map?.dispose();
+   724→    this.godRayMat?.dispose();
+   725→    for (const sprite of this.godRaySprites) {
+   726→      (sprite.material as THREE.SpriteMaterial).dispose();
+   727→    }
+   728→  }
+   729→}
+   730→

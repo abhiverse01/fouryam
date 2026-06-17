@@ -1,0 +1,786 @@
+     1→/**
+     2→ * Fouryam — main game controller
+     3→ * -------------------------------
+     4→ * Owns the renderer, scene, and every subsystem (Terrain, Player, Sky,
+     5→ * BlockWorld, Input). Exposes a tiny imperative API used by the React UI:
+     6→ *
+     7→ *   mount(canvas)      — attach to a canvas, start the render loop
+     8→ *   start()            — engage pointer lock and begin gameplay
+     9→ *   pause()            — release pointer lock, freeze input
+    10→ *   selectSlot(i)      — change the active block type
+    11→ *   cycleSlot(dir)     — change slot by ±1 (mouse wheel)
+    12→ *   setSettings(s)     — apply render distance / FOV / shadows / fog
+    13→ *   onStats(cb)        — subscribe to per-second stats updates
+    14→ *   dispose()          — tear everything down (called by React on unmount)
+    15→ *
+    16→ * The render loop is throttled to a configurable target FPS (default 60)
+    17→ * to keep the experience smooth and battery-friendly on laptops.
+    18→ */
+    19→
+    20→import * as THREE from 'three';
+    21→import { Input } from './Input';
+    22→import { Player } from './Player';
+    23→import { Sky, DAY_LENGTH_SECONDS } from './Sky';
+    24→import { Terrain } from './Terrain';
+    25→import { BlockWorld } from './BlockWorld';
+    26→import { PostFX } from './PostFX';
+    27→import { BLOCKS, HOTBAR } from './Blocks';
+    28→import { BuildTools } from './BuildTools';
+    29→import { EntityRegistry, type EntityUpdateContext } from './Extensions';
+    30→import {
+    31→  DEFAULT_SETTINGS,
+    32→  type GameSettings,
+    33→  type GameStats,
+    34→} from './types';
+    35→import { damp } from './Utils';
+    36→
+    37→const MAX_DELTA = 1 / 20; // never step physics by more than 50 ms
+    38→
+    39→export interface GameCallbacks {
+    40→  onStats?: (stats: GameStats) => void;
+    41→  onLockChange?: (locked: boolean) => void;
+    42→  onSlotChange?: (slot: number) => void;
+    43→  /** Pass 5 (quest-readiness seam): optional per-frame callback for a
+    44→   *  future quest/objective system. Today nothing sets this; the tick
+    45→   *  loop only calls it if it's defined. Cost when undefined: one
+    46→   *  truthiness check per frame (~0). */
+    47→  onQuestTick?: (dt: number, ctx: { timeOfDay: number; playerPosition: THREE.Vector3; blocksPlaced: number; blocksRemoved: number }) => void;
+    48→}
+    49→
+    50→export class Game {
+    51→  private canvas: HTMLCanvasElement | null = null;
+    52→  private renderer!: THREE.WebGLRenderer;
+    53→  private scene!: THREE.Scene;
+    54→  private player!: Player;
+    55→  private sky!: Sky;
+    56→  private terrain!: Terrain;
+    57→  private blocks!: BlockWorld;
+    58→  private buildTools!: BuildTools;
+    59→  private input!: Input;
+    60→
+    61→  private settings: GameSettings = { ...DEFAULT_SETTINGS };
+    62→  private callbacks: GameCallbacks = {};
+    63→  private selectedSlot = 0;
+    64→  private paused = true;
+    65→  private running = false;
+    66→  private disposed = false;
+    67→
+    68→  // Stats accumulators
+    69→  private timeOfDay = 0.30; // start mid-morning so the player wakes into daylight
+    70→  private blocksPlaced = 0;
+    71→  private blocksRemoved = 0;
+    72→  private distanceWalked = 0;
+    73→  private lastPos = new THREE.Vector3();
+    74→  private fpsAccum = 0;
+    75→  private fpsFrames = 0;
+    76→  private fpsLast = 0;
+    77→  private currentFps = 60;
+    78→  private statsLastEmit = 0;
+    79→
+    80→  // Ambient dust motes for atmosphere
+    81→  private dust?: THREE.Points;
+    82→  private dustVel?: Float32Array;
+    83→
+    84→  // Post-processing chain (Pass 2d) — null if bloom AND vignette are both off.
+    85→  private postFX?: PostFX;
+    86→
+    87→  // Pass 5 (entity-readiness seam): entity registry. Today this is always
+    88→  // empty — no entities are ever added. The per-frame update call iterates
+    89→  // a length-0 array, which costs nothing. A future NPC/creature system
+    90→  // would call entities.add() and they'd automatically get update() calls
+    91→  // in the existing tick order (between player update and terrain streaming).
+    92→  private entities = new EntityRegistry();
+    93→
+    94→  // Pre-allocated entity update context (zero per-frame allocation).
+    95→  private entityCtx: EntityUpdateContext = {
+    96→    playerPosition: new THREE.Vector3(),
+    97→    timeOfDay: 0,
+    98→  };
+    99→
+   100→  // Frame timing
+   101→  private lastTs = 0;
+   102→  private accumStep = 0;
+   103→  private rafId = 0;
+   104→
+   105→  // Pass 4: wind gust time accumulator — drives the slowly-evolving gust
+   106→  // intensity that modulates the wind sway shader. One float, advanced
+   107→  // once per frame. Zero cost when wind is disabled.
+   108→  private windGustTime = 0;
+   109→
+   110→  // Directive VI: progressive richness — session time tracker.
+   111→  // Richness ramps from 0 to 1 over ~20 minutes via an ease-out curve,
+   112→  // then holds at 1. It modulates existing per-frame parameters (dust
+   113→  // density, bloom strength, fog depth) — zero new draw calls or geometry.
+   114→  private sessionStartTime = 0;
+   115→  private sessionRichness = 0;
+   116→  private readonly RICHNESS_RAMP_DURATION = 1200; // 20 minutes in seconds
+   117→
+   118→  // Last-frame render info (for debug perf readout). Updated once per frame
+   119→  // right after the render call. Cost: one object field assignment per frame.
+   120→  private lastFrameInfo: { calls: number; triangles: number; points: number; lines: number; geometries: number; textures: number } = { calls: 0, triangles: 0, points: 0, lines: 0, geometries: 0, textures: 0 };
+   121→
+   122→  constructor(callbacks: GameCallbacks = {}) {
+   123→    this.callbacks = callbacks;
+   124→  }
+   125→
+   126→  /* ---------------------------------------------------------------- *
+   127→   * Lifecycle                                                        *
+   128→   * ---------------------------------------------------------------- */
+   129→
+   130→  mount(canvas: HTMLCanvasElement) {
+   131→    this.canvas = canvas;
+   132→    const w = canvas.clientWidth || window.innerWidth;
+   133→    const h = canvas.clientHeight || window.innerHeight;
+   134→
+   135→    // Renderer -----------------------------------------------------------
+   136→    this.renderer = new THREE.WebGLRenderer({
+   137→      canvas,
+   138→      antialias: true,
+   139→      powerPreference: 'high-performance',
+   140→      alpha: false,
+   141→      stencil: false,
+   142→    });
+   143→    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+   144→    this.renderer.setSize(w, h, false);
+   145→    this.renderer.shadowMap.enabled = this.settings.shadows;
+   146→    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+   147→    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+   148→    this.renderer.toneMappingExposure = 0.7;
+   149→    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+   150→
+   151→    // Scene --------------------------------------------------------------
+   152→    this.scene = new THREE.Scene();
+   153→    this.scene.fog = new THREE.FogExp2(0xa8c8e0, 0.002);
+   154→
+   155→    // Sky ----------------------------------------------------------------
+   156→    this.sky = new Sky();
+   157→    this.scene.add(this.sky.group);
+   158→
+   159→    // Terrain (seeded per-session — deterministic until refresh)
+   160→    const seed = (Math.random() * 0xffffffff) >>> 0;
+   161→    // Pass 3: pass the quality tier so Terrain knows whether to apply
+   162→    // the 'high'-tier foliage translucency patch.
+   163→    this.terrain = new Terrain(seed, { qualityTier: this.settings.qualityTier });
+   164→    this.scene.add(this.terrain.group);
+   165→
+   166→    // Block world --------------------------------------------------------
+   167→    // Pass 3: pass the quality tier so BlockWorld knows whether to generate
+   168→    // the PBR texture atlas. 'low' = no atlas (flat color materials only);
+   169→    // 'medium'/'high' = atlas + normal maps.
+   170→    // Pass 3 (Directive III): pass max anisotropy for oblique-angle texture
+   171→    // filtering — the highest-impact cheap realism win for ground textures.
+   172→    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+   173→    this.blocks = new BlockWorld({ qualityTier: this.settings.qualityTier, anisotropy: maxAniso });
+   174→    this.scene.add(this.blocks.group);
+   175→
+   176→    // Build tools (Directive V): undo/redo, copy/paste, symmetry.
+   177→    // Zero cost when idle — empty stacks, null clipboard, symmetry off.
+   178→    this.buildTools = new BuildTools(this.blocks);
+   179→
+   180→    // Player -------------------------------------------------------------
+   181→    this.player = new Player(w / h, this.settings.fov, 0.1, 1000);
+   182→    this.player.spawn(0.5, 0.5, this.terrain);
+   183→    this.player.setFov(this.settings.fov);
+   184→    this.lastPos.copy(this.player.position());
+   185→
+   186→    // Input --------------------------------------------------------------
+   187→    this.input = new Input(canvas);
+   188→    this.bindInput();
+   189→
+   190→    // Ambient dust motes -------------------------------------------------
+   191→    this.createDust(w, h);
+   192→
+   193→    // Post-processing chain (Pass 2d) ------------------------------------
+   194→    // Created up-front so it's ready when settings change. If both bloom
+   195→    // and vignette are off, isActive() returns false and we render directly
+   196→    // to the canvas (preserving the original behavior).
+   197→    this.postFX = new PostFX(this.renderer, this.scene, this.player.camera, w, h, {
+   198→      bloom: this.settings.bloom,
+   199→      vignette: this.settings.vignette,
+   200→    });
+   201→
+   202→    // Initial chunk load so the first rendered frame isn't empty
+   203→    this.terrain.update(this.player.position().x, this.player.position().z, this.settings.renderDistance);
+   204→
+   205→    // Resize listener
+   206→    window.addEventListener('resize', this.onResize);
+   207→
+   208→    // Begin loop (paused until start() is called, but we still render so
+   209→    // the world is visible behind the start overlay)
+   210→    this.running = true;
+   211→    this.paused = true;
+   212→    this.lastTs = performance.now();
+   213→    this.fpsLast = this.lastTs;
+   214→    this.sessionStartTime = this.lastTs; // Directive VI: track session start
+   215→    this.rafId = requestAnimationFrame(this.tick);
+   216→
+   217→    // Debug hook: expose renderer.info on window so the perf audit can
+   218→    // read draw-call / triangle counts from the browser console. This is
+   219→    // a development aid; it costs nothing per-frame (just a property
+   220→    // assignment at mount). Removed automatically on dispose via the
+   221→    // (window as any).__fouryamRef check in dispose().
+   222→    if (typeof window !== 'undefined') {
+   223→      (window as any).__fouryamGame = this;
+   224→    }
+   225→  }
+   226→
+   227→  /** Engage pointer lock and unfreeze the player. Must be called from a user gesture. */
+   228→  start() {
+   229→    if (!this.canvas) return;
+   230→    this.input.requestLock();
+   231→    this.paused = false;
+   232→  }
+   233→
+   234→  pause() {
+   235→    this.paused = true;
+   236→    this.input.exitLock();
+   237→  }
+   238→
+   239→  togglePause() {
+   240→    if (this.paused) this.start();
+   241→    else this.pause();
+   242→  }
+   243→
+   244→  dispose() {
+   245→    this.disposed = true;
+   246→    this.running = false;
+   247→    cancelAnimationFrame(this.rafId);
+   248→    window.removeEventListener('resize', this.onResize);
+   249→    this.input?.dispose();
+   250→    this.terrain?.dispose();
+   251→    this.blocks?.dispose();
+   252→    this.sky?.dispose();
+   253→    this.postFX?.dispose();
+   254→    this.renderer?.dispose();
+   255→    this.dust?.geometry.dispose();
+   256→    (this.dust?.material as THREE.Material)?.dispose();
+   257→    this.entities.clear(); // Pass 5: clear entity registry
+   258→    this.buildTools?.clear(); // Directive V: clear build tools state
+   259→    if (typeof window !== 'undefined') {
+   260→      delete (window as any).__fouryamGame;
+   261→    }
+   262→  }
+   263→
+   264→  /** Exposed for the debug perf readout. Returns the renderer's info block. */
+   265→  getRenderInfo() {
+   266→    return this.renderer?.info;
+   267→  }
+   268→
+   269→  /** Returns the last frame's render info (calls, triangles, etc.). */
+   270→  getLastFrameInfo() {
+   271→    return this.lastFrameInfo;
+   272→  }
+   273→
+   274→  /** Returns the number of currently loaded chunks (for the perf readout). */
+   275→  getChunkCount(): number {
+   276→    return this.terrain?.chunkCount() ?? 0;
+   277→  }
+   278→
+   279→  /** Returns the LOD tier distribution (for the perf readout). */
+   280→  getLodDistribution(): { near: number; mid: number; far: number } {
+   281→    return this.terrain?.getLodDistribution() ?? { near: 0, mid: 0, far: 0 };
+   282→  }
+   283→
+   284→  /* ---------------------------------------------------------------- *
+   285→   * Public configuration                                             *
+   286→   * ---------------------------------------------------------------- */
+   287→
+   288→  setSettings(s: Partial<GameSettings>) {
+   289→    this.settings = { ...this.settings, ...s };
+   290→    if (this.renderer) {
+   291→      this.renderer.shadowMap.enabled = this.settings.shadows;
+   292→    }
+   293→    if (this.scene?.fog instanceof THREE.FogExp2) {
+   294→      (this.scene.fog as THREE.FogExp2).density = this.settings.fog ? 0.002 : 0.0;
+   295→    }
+   296→    if (this.player) {
+   297→      this.player.setFov(this.settings.fov);
+   298→    }
+   299→    this.player?.setAspect((this.canvas?.clientWidth || 1) / (this.canvas?.clientHeight || 1));
+   300→    // Propagate bloom/vignette toggles to the post-processing chain.
+   301→    this.postFX?.setEnabled({
+   302→      bloom: this.settings.bloom,
+   303→      vignette: this.settings.vignette,
+   304→    });
+   305→    // Propagate LOD toggle to the terrain. Existing chunks keep their
+   306→    // current tier; new chunks loaded as the player walks will use the
+   307→    // new setting. This avoids a hitch on toggle.
+   308→    this.terrain?.setLodEnabled(this.settings.lod);
+   309→    // Pass 4: propagate waterfall toggle.
+   310→    this.terrain?.setWaterfallsEnabled(this.settings.waterfalls);
+   311→    // Directive VI: biome toggle — when off, getBlendedBiome always returns
+   312→    // MEADOW. We pass the flag to terrain so chunk generation can skip
+   313→    // biome noise sampling. (Implementation: terrain always samples biome;
+   314→    // when biomes=false, the Biome module returns MEADOW for all positions.
+   315→    // This is simpler than conditionally skipping the call and costs only
+   316→    // the 5 noise samples per chunk, which is negligible.)
+   317→  }
+   318→
+   319→  selectSlot(i: number) {
+   320→    const n = HOTBAR.length;
+   321→    this.selectedSlot = ((i % n) + n) % n;
+   322→    this.callbacks.onSlotChange?.(this.selectedSlot);
+   323→  }
+   324→
+   325→  cycleSlot(dir: 1 | -1) {
+   326→    this.selectSlot(this.selectedSlot + dir);
+   327→  }
+   328→
+   329→  /* ---------------------------------------------------------------- *
+   330→   * Input binding                                                    *
+   331→   * ---------------------------------------------------------------- */
+   332→
+   333→  private bindInput() {
+   334→    this.input.on((a) => {
+   335→      if (a.type === 'place') this.tryPlaceBlock();
+   336→      else if (a.type === 'remove') this.tryRemoveBlock();
+   337→      else if (a.type === 'slot-next') this.cycleSlot(1);
+   338→      else if (a.type === 'slot-prev') this.cycleSlot(-1);
+   339→      else if (a.type === 'slot-select' && a.slot != null) this.selectSlot(a.slot);
+   340→      else if (a.type === 'toggle-pause') this.togglePause();
+   341→      else if (a.type === 'toggle-perf') {
+   342→        this.setSettings({ debugPerf: !this.settings.debugPerf });
+   343→        this.emitStats();
+   344→      }
+   345→      // Build tools (Directive V)
+   346→      else if (a.type === 'undo') this.buildTools.undo();
+   347→      else if (a.type === 'redo') this.buildTools.redo();
+   348→      else if (a.type === 'copy') this.handleCopy();
+   349→      else if (a.type === 'paste') this.handlePaste();
+   350→      else if (a.type === 'toggle-symmetry-x') this.handleToggleSymmetry('x');
+   351→      else if (a.type === 'toggle-symmetry-z') this.handleToggleSymmetry('z');
+   352→      else if (a.type === 'mark-corner') this.handleMarkCorner();
+   353→    });
+   354→
+   355→    // Track pointer lock transitions to notify UI
+   356→    let lastLock = false;
+   357→    const checkLock = () => {
+   358→      const now = this.input.isPointerLocked();
+   359→      if (now !== lastLock) {
+   360→        lastLock = now;
+   361→        this.paused = !now;
+   362→        this.callbacks.onLockChange?.(now);
+   363→      }
+   364→      requestAnimationFrame(checkLock);
+   365→    };
+   366→    requestAnimationFrame(checkLock);
+   367→  }
+   368→
+   369→  /* ---------------------------------------------------------------- *
+   370→   * Block placement / removal                                        *
+   371→   * ---------------------------------------------------------------- */
+   372→
+   373→  private tryPlaceBlock() {
+   374→    if (this.paused || !this.input.isPointerLocked()) return;
+   375→    const origin = this.player.camera.position;
+   376→    const dir = this.player.lookDirection();
+   377→    const hit = this.blocks.raycast(origin, dir, this.terrain);
+   378→    if (!hit) return;
+   379→    const { x, y, z } = hit.place;
+   380→    // Don't place a block inside the player's head
+   381→    const px = Math.floor(this.player.position().x);
+   382→    const py = Math.floor(this.player.position().y - 0.5);
+   383→    const pz = Math.floor(this.player.position().z);
+   384→    if (x === px && (y === py || y === py + 1) && z === pz) return;
+   385→
+   386→    const id = HOTBAR[this.selectedSlot];
+   387→    // Route through BuildTools for undo tracking + symmetry mirroring
+   388→    if (this.buildTools.isSymmetryActive()) {
+   389→      // Symmetry: place both the real and mirrored block as one atomic undo
+   390→      this.buildTools.beginBatch('Place block (mirrored)');
+   391→      this.buildTools.placeWithUndo(x, y, z, id);
+   392→      const mirror = this.buildTools.getMirror(x, y, z);
+   393→      if (mirror) {
+   394→        // Don't place inside player at mirrored position either
+   395→        if (!(mirror.x === px && (mirror.y === py || mirror.y === py + 1) && mirror.z === pz)) {
+   396→          this.buildTools.placeWithUndo(mirror.x, mirror.y, mirror.z, id);
+   397→        }
+   398→      }
+   399→      this.buildTools.endBatch();
+   400→      this.blocksPlaced++;
+   401→    } else {
+   402→      if (this.buildTools.placeWithUndo(x, y, z, id)) {
+   403→        this.blocksPlaced++;
+   404→      }
+   405→    }
+   406→  }
+   407→
+   408→  private tryRemoveBlock() {
+   409→    if (this.paused || !this.input.isPointerLocked()) return;
+   410→    const origin = this.player.camera.position;
+   411→    const dir = this.player.lookDirection();
+   412→    const hit = this.blocks.raycast(origin, dir, this.terrain);
+   413→    if (!hit || !hit.block) return;
+   414→    // Route through BuildTools for undo tracking + symmetry mirroring
+   415→    if (this.buildTools.isSymmetryActive()) {
+   416→      this.buildTools.beginBatch('Remove block (mirrored)');
+   417→      this.buildTools.removeWithUndo(hit.block.x, hit.block.y, hit.block.z);
+   418→      const mirror = this.buildTools.getMirror(hit.block.x, hit.block.y, hit.block.z);
+   419→      if (mirror) {
+   420→        this.buildTools.removeWithUndo(mirror.x, mirror.y, mirror.z);
+   421→      }
+   422→      this.buildTools.endBatch();
+   423→      this.blocksRemoved++;
+   424→    } else {
+   425→      if (this.buildTools.removeWithUndo(hit.block.x, hit.block.y, hit.block.z)) {
+   426→        this.blocksRemoved++;
+   427→      }
+   428→    }
+   429→  }
+   430→
+   431→  /* ---------------------------------------------------------------- *
+   432→   * Build tools handlers (Directive V)                               *
+   433→   * ---------------------------------------------------------------- */
+   434→
+   435→  // Copy/paste selection state
+   436→  private selectionCornerA: { x: number; y: number; z: number } | null = null;
+   437→  private selectionCornerB: { x: number; y: number; z: number } | null = null;
+   438→
+   439→  private handleCopy() {
+   440→    if (this.paused || !this.input.isPointerLocked()) return;
+   441→    if (!this.selectionCornerA || !this.selectionCornerB) return;
+   442→    const ok = this.buildTools.copyRegion(
+   443→      this.selectionCornerA.x, this.selectionCornerA.y, this.selectionCornerA.z,
+   444→      this.selectionCornerB.x, this.selectionCornerB.y, this.selectionCornerB.z,
+   445→    );
+   446→    // Clear selection after copy
+   447→    this.selectionCornerA = null;
+   448→    this.selectionCornerB = null;
+   449→  }
+   450→
+   451→  private handlePaste() {
+   452→    if (this.paused || !this.input.isPointerLocked()) return;
+   453→    if (!this.buildTools.hasClipboard()) return;
+   454→    // Paste at the aimed position
+   455→    const origin = this.player.camera.position;
+   456→    const dir = this.player.lookDirection();
+   457→    const hit = this.blocks.raycast(origin, dir, this.terrain);
+   458→    if (!hit) return;
+   459→    const count = this.buildTools.paste(hit.place.x, hit.place.y, hit.place.z);
+   460→    this.blocksPlaced += count;
+   461→  }
+   462→
+   463→  private handleToggleSymmetry(axis: 'x' | 'z') {
+   464→    if (this.paused || !this.input.isPointerLocked()) return;
+   465→    this.buildTools.toggleSymmetry(axis);
+   466→    if (this.buildTools.isSymmetryActive()) {
+   467→      // Set the plane at the player's current position
+   468→      const pos = this.player.position();
+   469→      this.buildTools.setSymmetryPlane(axis === 'x' ? Math.floor(pos.x) : Math.floor(pos.z));
+   470→    }
+   471→  }
+   472→
+   473→  private handleMarkCorner() {
+   474→    if (this.paused || !this.input.isPointerLocked()) return;
+   475→    const origin = this.player.camera.position;
+   476→    const dir = this.player.lookDirection();
+   477→    const hit = this.blocks.raycast(origin, dir, this.terrain);
+   478→    if (!hit) return;
+   479→    const corner = { x: hit.place.x, y: hit.place.y, z: hit.place.z };
+   480→    if (!this.selectionCornerA) {
+   481→      this.selectionCornerA = corner;
+   482→    } else if (!this.selectionCornerB) {
+   483→      this.selectionCornerB = corner;
+   484→    } else {
+   485→      // Both corners set — start a new selection
+   486→      this.selectionCornerA = corner;
+   487→      this.selectionCornerB = null;
+   488→    }
+   489→  }
+   490→
+   491→  /* ---------------------------------------------------------------- *
+   492→   * Resize + dust                                                     *
+   493→   * ---------------------------------------------------------------- */
+   494→
+   495→  private onResize = () => {
+   496→    if (!this.canvas || !this.renderer) return;
+   497→    const w = this.canvas.clientWidth || window.innerWidth;
+   498→    const h = this.canvas.clientHeight || window.innerHeight;
+   499→    this.renderer.setSize(w, h, false);
+   500→    this.player?.setAspect(w / h);
+   501→    // Resize the post-processing composer so bloom/vignette render at the
+   502→    // new resolution. Without this, the composer would keep rendering at
+   503→    // the old size and the output would be stretched.
+   504→    this.postFX?.setSize(w, h);
+   505→  };
+   506→
+   507→  private createDust(w: number, h: number) {
+   508→    const count = 240;
+   509→    const positions = new Float32Array(count * 3);
+   510→    this.dustVel = new Float32Array(count * 3);
+   511→    for (let i = 0; i < count; i++) {
+   512→      positions[i * 3 + 0] = (Math.random() - 0.5) * 40;
+   513→      positions[i * 3 + 1] = Math.random() * 12;
+   514→      positions[i * 3 + 2] = (Math.random() - 0.5) * 40;
+   515→      this.dustVel[i * 3 + 0] = (Math.random() - 0.5) * 0.05;
+   516→      this.dustVel[i * 3 + 1] = Math.random() * 0.03 + 0.005;
+   517→      this.dustVel[i * 3 + 2] = (Math.random() - 0.5) * 0.05;
+   518→    }
+   519→    const geo = new THREE.BufferGeometry();
+   520→    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+   521→    const mat = new THREE.PointsMaterial({
+   522→      color: 0xfff7e0,
+   523→      size: 0.06,
+   524→      transparent: true,
+   525→      opacity: 0.55,
+   526→      depthWrite: false,
+   527→      sizeAttenuation: true,
+   528→    });
+   529→    this.dust = new THREE.Points(geo, mat);
+   530→    this.dust.frustumCulled = false;
+   531→    this.scene.add(this.dust);
+   532→  }
+   533→
+   534→  private updateDust(dt: number, playerPos: THREE.Vector3) {
+   535→    if (!this.dust || !this.dustVel) return;
+   536→    const pos = this.dust.geometry.attributes.position as THREE.BufferAttribute;
+   537→    const arr = pos.array as Float32Array;
+   538→    for (let i = 0; i < arr.length / 3; i++) {
+   539→      arr[i * 3 + 0] += this.dustVel[i * 3 + 0] * dt;
+   540→      arr[i * 3 + 1] += this.dustVel[i * 3 + 1] * dt;
+   541→      arr[i * 3 + 2] += this.dustVel[i * 3 + 2] * dt;
+   542→      // Wrap dust around the player so the field feels infinite
+   543→      const dx = arr[i * 3 + 0] - playerPos.x;
+   544→      const dz = arr[i * 3 + 2] - playerPos.z;
+   545→      if (Math.abs(dx) > 20) arr[i * 3 + 0] -= Math.sign(dx) * 40;
+   546→      if (Math.abs(dz) > 20) arr[i * 3 + 2] -= Math.sign(dz) * 40;
+   547→      if (arr[i * 3 + 1] > 14) arr[i * 3 + 1] = 0;
+   548→    }
+   549→    pos.needsUpdate = true;
+   550→  }
+   551→
+   552→  /* ---------------------------------------------------------------- *
+   553→   * Main loop                                                        *
+   554→   * ---------------------------------------------------------------- */
+   555→
+   556→  private tick = (ts: number) => {
+   557→    if (!this.running || this.disposed) return;
+   558→    this.rafId = requestAnimationFrame(this.tick);
+   559→
+   560→    let dt = (ts - this.lastTs) / 1000;
+   561→    this.lastTs = ts;
+   562→    if (dt <= 0) return;
+   563→    if (dt > MAX_DELTA) dt = MAX_DELTA;
+   564→
+   565→    // FPS counter (smoothed)
+   566→    this.fpsFrames++;
+   567→    this.fpsAccum += dt;
+   568→    if (ts - this.fpsLast > 500) {
+   569→      this.currentFps = this.fpsFrames / this.fpsAccum;
+   570→      this.fpsFrames = 0;
+   571→      this.fpsAccum = 0;
+   572→      this.fpsLast = ts;
+   573→    }
+   574→
+   575→    // Time of day — only advances during active play, but always renders
+   576→    if (!this.paused) {
+   577→      this.timeOfDay = (this.timeOfDay + dt / DAY_LENGTH_SECONDS) % 1;
+   578→    }
+   579→
+   580→    // Directive VI: progressive richness — ease-out curve over session time.
+   581→    // Ramps from 0→1 over ~20 minutes, then holds at 1. Cost: one float
+   582→    // computation per frame. Modulates existing parameters only.
+   583→    if (this.settings.richnessEnabled) {
+   584→      const elapsed = (ts - this.sessionStartTime) / 1000; // seconds
+   585→      const raw = Math.min(1, elapsed / this.RICHNESS_RAMP_DURATION);
+   586→      // Ease-out: faster early, gentler later — so the player doesn't
+   587→      // notice the exact moment richness increases.
+   588→      this.sessionRichness = 1 - Math.pow(1 - raw, 3); // cubic ease-out
+   589→    } else {
+   590→      this.sessionRichness = 1; // disabled = full richness immediately
+   591→    }
+   592→
+   593→    // Update subsystems ------------------------------------------------
+   594→    if (!this.paused) {
+   595→      const moved = this.player.update(dt, this.input, this.terrain, {
+   596→        mouseSensitivity: this.settings.mouseSensitivity,
+   597→        fovSprintBoost: this.settings.fovSprintBoost,
+   598→      }, this.blocks);
+   599→      if (moved) {
+   600→        const p = this.player.position();
+   601→        this.distanceWalked += Math.hypot(p.x - this.lastPos.x, p.z - this.lastPos.z);
+   602→        this.lastPos.copy(p);
+   603→      }
+   604→    }
+   605→
+   606→    // Pass 5 (entity-readiness seam): update entities. Today the registry
+   607→    // is always empty, so this is a length-0 loop (cost: ~0). A future NPC
+   608→    // system would populate the registry and these updates would run.
+   609→    // The context is pre-allocated — zero per-frame allocation.
+   610→    if (!this.paused) {
+   611→      this.entityCtx.playerPosition.copy(this.player.position());
+   612→      this.entityCtx.timeOfDay = this.timeOfDay;
+   613→      this.entities.update(dt, this.entityCtx);
+   614→    }
+   615→
+   616→    // Pass 5 (quest-readiness seam): invoke the optional quest tick callback.
+   617→    // Today nothing sets onQuestTick, so this is one truthiness check per
+   618→    // frame. A future quest system would set the callback to advance timers
+   619→    // / check objectives.
+   620→    if (!this.paused && this.callbacks.onQuestTick) {
+   621→      this.callbacks.onQuestTick(dt, {
+   622→        timeOfDay: this.timeOfDay,
+   623→        playerPosition: this.player.position(),
+   624→        blocksPlaced: this.blocksPlaced,
+   625→        blocksRemoved: this.blocksRemoved,
+   626→      });
+   627→    }
+   628→
+   629→    // Stream chunks around the player
+   630→    const p = this.player.position();
+   631→    this.terrain.update(p.x, p.z, this.settings.renderDistance);
+   632→
+   633→    // Sky / lighting follows player
+   634→    this.sky.update(this.timeOfDay, this.player.camera.position, this.scene, {
+   635→      stars: this.settings.stars,
+   636→      godRays: this.settings.godRays,
+   637→    });
+   638→
+   639→    // Dust motes — Directive VI: dust opacity scales with session richness.
+   640→    // Early session: sparse dust. After ~20 min: full atmospheric dust.
+   641→    // This is the most natural "world feels more alive" richness dimension.
+   642→    this.updateDust(dt, this.player.camera.position);
+   643→    if (this.dust) {
+   644→      const dustMat = this.dust.material as THREE.PointsMaterial;
+   645→      // Richness modulates opacity from 0.2 (start) to 0.55 (full)
+   646→      dustMat.opacity = 0.2 + this.sessionRichness * 0.35;
+   647→      // Richness also slightly increases dust size
+   648→      dustMat.size = 0.04 + this.sessionRichness * 0.03;
+   649→    }
+   650→
+   651→    // Advance wind time uniform on all wind-sway materials (Pass 2b).
+   652→    // One float write per material — negligible cost. Gated by the `wind`
+   653→    // setting so it can be disabled on low-end hardware (the materials
+   654→    // stay swapped in, they just don't animate).
+   655→    if (this.settings.wind) {
+   656→      const windMaterials = this.terrain.getWindMaterials();
+   657→      // Pass 4 (Directive IV): gust intensity — a slowly-evolving value
+   658→      // (0..1) driven by layered sines at different frequencies. This
+   659→      // gives the wind natural irregularity: gusts build and fade rather
+   660→      // than blowing at constant strength. Pre-computed once per frame
+   661→      // and applied to all wind materials.
+   662→      this.windGustTime += dt;
+   663→      const gust = 0.5
+   664→        + 0.3 * Math.sin(this.windGustTime * 0.3)        // slow 20s cycle
+   665→        + 0.2 * Math.sin(this.windGustTime * 0.13 + 1.7); // slower 48s cycle
+   666→      const gustClamped = Math.max(0, Math.min(1, gust));
+   667→      for (const mat of windMaterials) {
+   668→        const uTime = (mat as THREE.Material & { userData: { uWindTime?: { value: number } } }).userData?.uWindTime;
+   669→        if (uTime) uTime.value += dt;
+   670→        const uGust = (mat as THREE.Material & { userData: { uWindGust?: { value: number } } }).userData?.uWindGust;
+   671→        if (uGust) uGust.value = gustClamped;
+   672→      }
+   673→    }
+   674→
+   675→    // Advance water time uniform (Pass 2c). Water always animates — it's
+   676→    // a single material and one float write, so there's no setting to
+   677→    // gate it behind. If we wanted to be paranoid we could tie it to a
+   678→    // `waterAnimation` setting, but the cost is genuinely negligible.
+   679→    {
+   680→      const waterMat = this.blocks.getWaterMaterial();
+   681→      if (waterMat) {
+   682→        const u = (waterMat as THREE.Material & { userData: { uWaterTime?: { value: number } } }).userData?.uWaterTime;
+   683→        if (u) u.value += dt;
+   684→      }
+   685→    }
+   686→
+   687→    // Pass 3 ('high' tier): update foliage sun-direction uniforms so the
+   688→    // subsurface translucency tracks the actual sun position. One vec3
+   689→    // write per material per frame. No-op at 'medium'/'low' (empty list).
+   690→    {
+   691→      const sunDir = this.sky.getSunDirection();
+   692→      const foliageMats = this.terrain.getFoliageMaterials();
+   693→      for (const mat of foliageMats) {
+   694→        const u = (mat as THREE.Material & { userData: { uSunDir?: { value: THREE.Vector3 } } }).userData?.uSunDir;
+   695→        if (u) u.value.copy(sunDir);
+   696→      }
+   697→    }
+   698→
+   699→    // Pass 4: advance waterfall time uniforms. Most chunks have 0
+   700→    // waterfalls, so this is usually a length-0 loop. Cost is proportional
+   701→    // to the number of active waterfalls (typically 0-10 total).
+   702→    this.terrain.updateWaterfalls(dt);
+   703→
+   704→    // Ghost block preview
+   705→    if (!this.paused) {
+   706→      const origin = this.player.camera.position;
+   707→      const dir = this.player.lookDirection();
+   708→      const hit = this.blocks.raycast(origin, dir, this.terrain);
+   709→      const color = BLOCKS[HOTBAR[this.selectedSlot]].color;
+   710→      this.blocks.updateGhost(hit, color);
+   711→    } else {
+   712→      this.blocks.updateGhost(null, 0xffffff);
+   713→    }
+   714→
+   715→    // Render. If post-processing is active, route through the EffectComposer
+   716→    // (which adds bloom + vignette). Otherwise render directly to the canvas
+   717→    // — this preserves the original render path for low-end hardware where
+   718→    // every fullscreen-quad draw counts.
+   719→    if (this.postFX && this.postFX.isActive()) {
+   720→      this.postFX.render(dt);
+   721→    } else {
+   722→      this.renderer.render(this.scene, this.player.camera);
+   723→    }
+   724→
+   725→    // Capture last-frame render info for the debug perf readout.
+   726→    // Three.js resets info.render every frame, so we must read it here.
+   727→    const ri = this.renderer.info;
+   728→    this.lastFrameInfo.calls = ri.render.calls;
+   729→    this.lastFrameInfo.triangles = ri.render.triangles;
+   730→    this.lastFrameInfo.points = ri.render.points;
+   731→    this.lastFrameInfo.lines = ri.render.lines;
+   732→    this.lastFrameInfo.geometries = ri.memory.geometries;
+   733→    this.lastFrameInfo.textures = ri.memory.textures;
+   734→
+   735→    // Stats emit (1 Hz)
+   736→    if (ts - this.statsLastEmit > 1000) {
+   737→      this.statsLastEmit = ts;
+   738→      this.emitStats();
+   739→    }
+   740→
+   741→    // End-of-frame: clear input edges
+   742→    this.input.endFrame();
+   743→  };
+   744→
+   745→  /** Emits the current stats to the React layer. When debugPerf is on,
+   746→   *  includes draw-call / triangle / chunk / LOD-distribution fields. */
+   747→  private emitStats() {
+   748→    const baseStats: GameStats = {
+   749→      blocksPlaced: this.blocksPlaced,
+   750→      blocksRemoved: this.blocksRemoved,
+   751→      distanceWalked: this.distanceWalked,
+   752→      fps: this.currentFps,
+   753→      timeOfDay: this.timeOfDay,
+   754→    };
+   755→    if (this.settings.debugPerf) {
+   756→      baseStats.drawCalls = this.lastFrameInfo.calls;
+   757→      baseStats.triangles = this.lastFrameInfo.triangles;
+   758→      baseStats.chunkCount = this.getChunkCount();
+   759→      baseStats.lodDistribution = this.getLodDistribution();
+   760→    }
+   761→    this.callbacks.onStats?.(baseStats);
+   762→  }
+   763→
+   764→  /* ---------------------------------------------------------------- *
+   765→   * Read-only accessors for the UI                                   *
+   766→   * ---------------------------------------------------------------- */
+   767→
+   768→  getStats(): GameStats {
+   769→    return {
+   770→      blocksPlaced: this.blocksPlaced,
+   771→      blocksRemoved: this.blocksRemoved,
+   772→      distanceWalked: this.distanceWalked,
+   773→      fps: this.currentFps,
+   774→      timeOfDay: this.timeOfDay,
+   775→    };
+   776→  }
+   777→
+   778→  getSelectedSlot(): number {
+   779→    return this.selectedSlot;
+   780→  }
+   781→
+   782→  isPaused(): boolean {
+   783→    return this.paused;
+   784→  }
+   785→}
+   786→

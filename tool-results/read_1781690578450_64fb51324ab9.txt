@@ -1,0 +1,859 @@
+     1→/**
+     2→ * Fouryam — infinite chunked terrain
+     3→ * -----------------------------------
+     4→ * The world is divided into CHUNK_SIZE × CHUNK_SIZE tiles (32×32 by default).
+     5→ * Around the player we keep a square shell of `renderDistance` chunks loaded;
+     6→ * chunks outside that shell are disposed and their GPU buffers returned to
+     7→ * a pool. This gives the player the feeling of an endless meadow without
+     8→ * ever consuming unbounded memory.
+     9→ *
+    10→ * Each chunk owns:
+    11→ *   - One ground mesh (a 32×32 plane with subtle elevation noise + vertex
+    12→ *     colours for grass variation).
+    13→ *   - A handful of InstancedMesh "decoration layers" (grass tufts, rocks,
+    14→ *     flowers, trees). Instances are pre-baked at chunk-build time so per-
+    15→ *     frame cost is essentially zero.
+    16→ *
+    17→ * Everything is deterministic from a per-session seed, so the same world
+    18→ * shape greets the player every visit (until they refresh, of course).
+    19→ */
+    20→
+    21→import * as THREE from 'three';
+    22→import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+    23→import { SimplexNoise, lerp, smoothstep, mulberry32 } from './Utils';
+    24→import { createWindSwayMaterial, createGroundDetailMaterial, createFoliageTranslucencyMaterial } from './WindMaterials';
+    25→import { getLodTier, chunkDistance, type LodTier } from './LOD';
+    26→import { organicDisplace, organicGrassBend, organicTrunk } from './OrganicGeometry';
+    27→import { scanForWaterfalls, advanceWaterfallTime, type WaterfallInstance } from './Waterfall';
+    28→import { getBlendedBiome, type BiomeProfile } from './Biome';
+    29→import type { GameSettings } from './types';
+    30→
+    31→export const CHUNK_SIZE = 32;
+    32→const MAX_CHUNKS = 256; // soft cap on simultaneously loaded chunks
+    33→
+    34→/* ------------------------------------------------------------------ *
+    35→ * Reusable geometries & materials (created once, shared by chunks)   *
+    36→ *                                                                    *
+    37→ * Pass 2 (LOD): ground geometry is now a CACHE per subdivision level *
+    38→ * instead of a single shared geometry. Three levels: 16 (near), 8   *
+    39→ * (mid), 4 (far). Each is created on first use and reused by every  *
+    40→ * chunk at that tier. Decoration geometries stay shared globally.    *
+    41→ * ------------------------------------------------------------------ */
+    42→
+    43→let sharedGrassGeo: THREE.BufferGeometry;
+    44→let sharedRockGeo: THREE.IcosahedronGeometry;
+    45→let sharedRockTallGeo: THREE.ConeGeometry;
+    46→let sharedFlowerStemGeo: THREE.CylinderGeometry;
+    47→let sharedFlowerBudGeo: THREE.IcosahedronGeometry;
+    48→let sharedTrunkGeo: THREE.CylinderGeometry;
+    49→let sharedCanopyGeo: THREE.IcosahedronGeometry;
+    50→let sharedPineCanopyGeo: THREE.ConeGeometry;
+    51→let sharedMushroomCapGeo: THREE.SphereGeometry;
+    52→let sharedMushroomStemGeo: THREE.CylinderGeometry;
+    53→
+    54→// Cache of ground geometries by subdivision level. Keyed by subdiv count.
+    55→// Each entry is a base plane (no per-chunk displacement) that gets cloned
+    56→// + displaced per chunk. Cloning is cheaper than rebuilding from scratch.
+    57→const groundGeoCache = new Map<number, THREE.PlaneGeometry>();
+    58→
+    59→function getGroundGeo(subdivisions: number): THREE.PlaneGeometry {
+    60→  let geo = groundGeoCache.get(subdivisions);
+    61→  if (!geo) {
+    62→    geo = new THREE.PlaneGeometry(CHUNK_SIZE, CHUNK_SIZE, subdivisions, subdivisions);
+    63→    geo.rotateX(-Math.PI / 2);
+    64→    groundGeoCache.set(subdivisions, geo);
+    65→  }
+    66→  return geo;
+    67→}
+    68→
+    69→function ensureSharedAssets() {
+    70→  if (sharedGrassGeo) return;
+    71→  // Pass 3 (Directive III): dedicated noise for organic geometry displacement.
+    72→  // Seeded deterministically so all instances of the same base geometry get
+    73→  // the SAME displacement (keeping geometries shared = no extra draw calls).
+    74→  // Per-instance variation comes from the InstancedMesh transform matrix.
+    75→  const organicNoise = new SimplexNoise(0x1234);
+    76→
+    77→  // Grass tuft — SIX crossed quads for a full, natural clump.
+    78→  // Three pairs at 30° offset create 6 blades that read as a proper
+    79→  // grass clump from any angle. Slightly taller (0.65) for a lush look.
+    80→  const blade1 = new THREE.PlaneGeometry(0.35, 0.65);
+    81→  blade1.translate(0, 0.325, 0);
+    82→  const blade2 = blade1.clone();
+    83→  blade2.rotateY(Math.PI / 2);
+    84→  const blade3 = blade1.clone();
+    85→  blade3.rotateY(Math.PI / 3);
+    86→  const blade4 = blade1.clone();
+    87→  blade4.rotateY(-Math.PI / 3);
+    88→  const blade5 = blade1.clone();
+    89→  blade5.rotateY((Math.PI * 2) / 3);
+    90→  const blade6 = blade1.clone();
+    91→  blade6.rotateY(-(Math.PI * 2) / 3);
+    92→  sharedGrassGeo = mergeGeometries([blade1, blade2, blade3, blade4, blade5, blade6])!;
+    93→  organicGrassBend(sharedGrassGeo, 0.16);
+    94→
+    95→  // Rocks — higher detail (detail 2 = 320 tris) for smooth eroded surfaces.
+    96→  // Stronger displacement for more dramatic, natural boulder silhouettes.
+    97→  sharedRockGeo = new THREE.IcosahedronGeometry(0.6, 2);
+    98→  organicDisplace(sharedRockGeo, organicNoise, 1.8, 0.28, 100);
+    99→
+   100→  // Tall rocks — more sides + stronger displacement for weathered look
+   101→  sharedRockTallGeo = new THREE.ConeGeometry(0.5, 1.8, 10);
+   102→  organicDisplace(sharedRockTallGeo, organicNoise, 1.8, 0.20, 200);
+   103→  sharedRockTallGeo.translate(0, 0.9, 0);
+   104→
+   105→  sharedFlowerStemGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.4, 5);
+   106→  sharedFlowerStemGeo.translate(0, 0.2, 0);
+   107→  sharedFlowerBudGeo = new THREE.IcosahedronGeometry(0.09, 1);
+   108→  sharedFlowerBudGeo.translate(0, 0.42, 0);
+   109→
+   110→  // Directive IV: trunk from 6 sides to 12 sides — hexagonal prism →
+   111→  // round cylinder. Same instance count, ~2x triangles per trunk but
+   112→  // reads as real bark rather than a faceted prism.
+   113→  sharedTrunkGeo = new THREE.CylinderGeometry(0.25, 0.32, 3.2, 12);
+   114→  organicTrunk(sharedTrunkGeo, organicNoise, 0.06);
+   115→  sharedTrunkGeo.translate(0, 1.6, 0);
+   116→
+   117→  // Directive V: multi-layer canopy for depth. THREE displaced icospheres
+   118→  // at different scales, heights, and displacement seeds create a full,
+   119→  // natural tree crown with visible depth and irregular silhouette.
+   120→  const canopyInner = new THREE.IcosahedronGeometry(1.0, 2);
+   121→  organicDisplace(canopyInner, organicNoise, 1.0, 0.20, 300);
+   122→  canopyInner.translate(0, 3.2, 0);
+   123→  const canopyMid = new THREE.IcosahedronGeometry(1.5, 2);
+   124→  organicDisplace(canopyMid, organicNoise, 0.8, 0.35, 301);
+   125→  canopyMid.translate(0, 3.6, 0);
+   126→  const canopyOuter = new THREE.IcosahedronGeometry(1.9, 2);
+   127→  organicDisplace(canopyOuter, organicNoise, 0.6, 0.45, 302);
+   128→  canopyOuter.translate(0, 3.9, 0);
+   129→  sharedCanopyGeo = mergeGeometries([canopyInner, canopyMid, canopyOuter])!;
+   130→
+   131→  // Pine canopy — four tiered cone layers for a rich pine silhouette.
+   132→  const pineLayer1 = new THREE.ConeGeometry(1.6, 1.5, 12);
+   133→  organicDisplace(pineLayer1, organicNoise, 1.0, 0.10, 400);
+   134→  pineLayer1.translate(0, 3.2, 0);
+   135→  const pineLayer2 = new THREE.ConeGeometry(1.2, 1.4, 12);
+   136→  organicDisplace(pineLayer2, organicNoise, 1.0, 0.10, 401);
+   137→  pineLayer2.translate(0, 4.2, 0);
+   138→  const pineLayer3 = new THREE.ConeGeometry(0.85, 1.2, 10);
+   139→  organicDisplace(pineLayer3, organicNoise, 1.0, 0.10, 402);
+   140→  pineLayer3.translate(0, 5.1, 0);
+   141→  const pineLayer4 = new THREE.ConeGeometry(0.45, 0.8, 8);
+   142→  organicDisplace(pineLayer4, organicNoise, 1.0, 0.08, 403);
+   143→  pineLayer4.translate(0, 5.8, 0);
+   144→  sharedPineCanopyGeo = mergeGeometries([pineLayer1, pineLayer2, pineLayer3, pineLayer4])!;
+   145→
+   146→  sharedMushroomCapGeo = new THREE.SphereGeometry(0.18, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2);
+   147→  sharedMushroomCapGeo.translate(0, 0.22, 0);
+   148→  sharedMushroomCapGeo.scale(1, 0.6, 1);
+   149→  sharedMushroomStemGeo = new THREE.CylinderGeometry(0.05, 0.07, 0.22, 8);
+   150→  sharedMushroomStemGeo.translate(0, 0.11, 0);
+   151→}
+   152→
+   153→/* ------------------------------------------------------------------ *
+   154→ * Chunk                                                              *
+   155→ * ------------------------------------------------------------------ */
+   156→
+   157→class Chunk {
+   158→  cx: number;
+   159→  cz: number;
+   160→  group = new THREE.Group();
+   161→  private layers: THREE.InstancedMesh[] = [];
+   162→  private ground?: THREE.Mesh;
+   163→  private built = false;
+   164→  /** The LOD tier this chunk was built at. Stored for the debug perf readout. */
+   165→  tier?: LodTier;
+   166→  /** Directive VI: biome profile for this chunk. Deterministic from seed+coords. */
+   167→  biome?: BiomeProfile;
+   168→  /** Waterfalls in this chunk (Pass 4, Directive IV). Empty for most chunks. */
+   169→  private waterfalls: WaterfallInstance[] = [];
+   170→
+   171→  constructor(cx: number, cz: number) {
+   172→    this.cx = cx;
+   173→    this.cz = cz;
+   174→    this.group.position.set(cx * CHUNK_SIZE, 0, cz * CHUNK_SIZE);
+   175→    this.group.userData.chunk = this;
+   176→  }
+   177→
+   178→  isBuilt() {
+   179→    return this.built;
+   180→  }
+   181→
+   182→  build(
+   183→    noise: SimplexNoise,
+   184→    seed: number,
+   185→    materials: TerrainMaterials,
+   186→    tier: LodTier,
+   187→  ) {
+   188→    if (this.built) return;
+   189→    ensureSharedAssets();
+   190→    this.tier = tier;
+   191→
+   192→    // --- Directive VI: sample biome for this chunk -------------------
+   193→    // The biome is a pure function of world coordinates + seed, so a chunk
+   194→    // that's evicted and regenerated will get the same biome every time.
+   195→    // Cost: 5 noise samples + 5 biome lookups + weighted blend = negligible.
+   196→    const worldCenterX = this.cx * CHUNK_SIZE;
+   197→    const worldCenterZ = this.cz * CHUNK_SIZE;
+   198→    this.biome = getBlendedBiome(worldCenterX, worldCenterZ, seed);
+   199→    const biome = this.biome;
+   200→
+   201→    // --- Ground mesh with subtle elevation + colour variation ---------
+   202→    // The ground geometry is fetched from the per-subdivision cache (so
+   203→    // all NEAR chunks share one base geo, all MID share another, etc.)
+   204→    // and cloned so per-chunk vertex displacement doesn't leak.
+   205→    const baseGeo = getGroundGeo(tier.groundSubdivisions);
+   206→    const geo = baseGeo.clone();
+   207→    const colors = new Float32Array(geo.attributes.position.count * 3);
+   208→    const posAttr = geo.attributes.position as THREE.BufferAttribute;
+   209→    for (let i = 0; i < posAttr.count; i++) {
+   210→      const lx = posAttr.getX(i);
+   211→      const lz = posAttr.getZ(i);
+   212→      const wx = this.cx * CHUNK_SIZE + lx;
+   213→      const wz = this.cz * CHUNK_SIZE + lz;
+   214→      const h = noise.fbm2D(wx * 0.012, wz * 0.012, 4, 2, 0.5) * 0.7;
+   215→      posAttr.setY(i, h);
+   216→      const tint = noise.noise2D(wx * 0.05, wz * 0.05) * 0.5 + 0.5;
+   217→      // Multi-octave ground color: base green + dirt patches + dry grass
+   218→      // patches + elevation-based darkening. Four layers for rich variation.
+   219→      const dirtNoise = noise.noise2D(wx * 0.02, wz * 0.02) * 0.5 + 0.5;
+   220→      const dryNoise = noise.noise2D(wx * 0.08 + 100, wz * 0.08 + 100) * 0.5 + 0.5;
+   221→      const elevationTint = Math.max(0, 1 - Math.abs(h) * 1.5); // darker in valleys
+   222→      // Base green (tint controls shade variation)
+   223→      let r = lerp(0.26, 0.42, tint);
+   224→      let g = lerp(0.50, 0.70, tint);
+   225→      let b = lerp(0.20, 0.32, tint);
+   226→      // Dirt patches (warm brown) blended in where dirtNoise is high
+   227→      const dirtBlend = smoothstep(0.55, 0.75, dirtNoise) * 0.45;
+   228→      r = lerp(r, 0.42, dirtBlend);
+   229→      g = lerp(g, 0.33, dirtBlend);
+   230→      b = lerp(b, 0.20, dirtBlend);
+   231→      // Dry grass patches (yellow-green) blended in where dryNoise is high
+   232→      const dryBlend = smoothstep(0.60, 0.80, dryNoise) * 0.35;
+   233→      r = lerp(r, 0.55, dryBlend);
+   234→      g = lerp(g, 0.58, dryBlend);
+   235→      b = lerp(b, 0.28, dryBlend);
+   236→      // Elevation darkening: valleys are darker, peaks are brighter
+   237→      r *= lerp(0.75, 1.0, elevationTint);
+   238→      g *= lerp(0.75, 1.0, elevationTint);
+   239→      b *= lerp(0.75, 1.0, elevationTint);
+   240→      // Directive VI: apply biome ground tint
+   241→      r *= biome.groundTint.r;
+   242→      g *= biome.groundTint.g;
+   243→      b *= biome.groundTint.b;
+   244→      colors[i * 3 + 0] = r;
+   245→      colors[i * 3 + 1] = g;
+   246→      colors[i * 3 + 2] = b;
+   247→    }
+   248→    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+   249→    geo.computeVertexNormals();
+   250→
+   251→    const groundMat = materials.ground.clone();
+   252→    this.ground = new THREE.Mesh(geo, groundMat);
+   253→    this.ground.receiveShadow = true;
+   254→    this.ground.castShadow = false;
+   255→    this.ground.userData.isGround = true;
+   256→    this.group.add(this.ground);
+   257→
+   258→    // --- Decorations: grass, rocks, flowers, trees --------------------
+   259→    // Per-chunk PRNG seeded by (cx, cz) so the world is deterministic.
+   260→    const rng = mulberry32((seed ^ (this.cx * 73856093) ^ (this.cz * 19349663)) >>> 0);
+   261→
+   262→    // Base counts (NEAR tier). Each is multiplied by the tier's multiplier
+   263→    // AND the biome's multiplier — Directive VI: biome drives density.
+   264→    // If a multiplier is 0, the layer is skipped entirely (no InstancedMesh
+   265→    // created, no draw call cost — this is the key LOD saving).
+   266→    const grassCount = Math.floor(220 * tier.grassMultiplier * biome.grassMultiplier);
+   267→    const rockCount = Math.floor((4 + Math.floor(rng() * 6)) * tier.rockMultiplier * biome.rockMultiplier);
+   268→    const tallRockCount = Math.floor((1 + Math.floor(rng() * 3)) * tier.rockMultiplier * biome.rockMultiplier);
+   269→    const flowerCount = Math.floor((18 + Math.floor(rng() * 18)) * tier.flowerMultiplier * biome.flowerMultiplier);
+   270→    const treeCount = Math.floor((2 + Math.floor(rng() * 4)) * tier.treeMultiplier * biome.treeMultiplier);
+   271→    const pineCount = Math.floor((1 + Math.floor(rng() * 2)) * tier.pineMultiplier * biome.pineMultiplier);
+   272→    const mushroomCount = Math.floor((2 + Math.floor(rng() * 4)) * tier.mushroomMultiplier * biome.mushroomMultiplier);
+   273→
+   274→    const m = new THREE.Matrix4();
+   275→    const q = new THREE.Quaternion();
+   276→    const up = new THREE.Vector3(0, 1, 0);
+   277→
+   278→    // Helper to sample terrain height at a world position. Inlined for speed.
+   279→    const heightAt = (wx: number, wz: number) =>
+   280→      noise.fbm2D(wx * 0.012, wz * 0.012, 4, 2, 0.5) * 0.7;
+   281→
+   282→    // Grass tufts --------------------------------------------------------
+   283→    if (grassCount > 0) {
+   284→      const grass = new THREE.InstancedMesh(sharedGrassGeo, materials.grass, grassCount);
+   285→      grass.receiveShadow = true;
+   286→      grass.castShadow = false;
+   287→      const grassColor = new THREE.Color();
+   288→      for (let i = 0; i < grassCount; i++) {
+   289→        const lx = (rng() - 0.5) * CHUNK_SIZE;
+   290→        const lz = (rng() - 0.5) * CHUNK_SIZE;
+   291→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   292→        const ry = rng() * Math.PI;
+   293→        q.setFromAxisAngle(up, ry);
+   294→        const s = 0.6 + rng() * 0.9;
+   295→        m.compose(
+   296→          new THREE.Vector3(lx, h, lz),
+   297→          q,
+   298→          new THREE.Vector3(s, s, s),
+   299→        );
+   300→        grass.setMatrixAt(i, m);
+   301→        // Per-instance colour variation: wider range with distinct green,
+   302→        // yellow-green, and blue-green variants for natural meadow variety.
+   303→        const colorVar = 0.70 + rng() * 0.40;
+   304→        const variant = rng();
+   305→        if (variant < 0.3) {
+   306→          grassColor.setRGB(colorVar * 1.05, colorVar, colorVar * 0.72);
+   307→        } else if (variant < 0.5) {
+   308→          grassColor.setRGB(colorVar * 0.80, colorVar, colorVar * 0.88);
+   309→        } else {
+   310→          grassColor.setRGB(colorVar * 0.90, colorVar, colorVar * 0.78);
+   311→        }
+   312→        grass.setColorAt(i, grassColor);
+   313→      }
+   314→      grass.instanceMatrix.needsUpdate = true;
+   315→      if (grass.instanceColor) grass.instanceColor.needsUpdate = true;
+   316→      grass.frustumCulled = true;
+   317→      this.layers.push(grass);
+   318→      this.group.add(grass);
+   319→    }
+   320→
+   321→    // Rocks --------------------------------------------------------------
+   322→    if (rockCount > 0) {
+   323→      const rocks = new THREE.InstancedMesh(sharedRockGeo, materials.rock, rockCount);
+   324→      rocks.castShadow = tier.shadowCast;
+   325→      rocks.receiveShadow = true;
+   326→      const rockColor = new THREE.Color();
+   327→      for (let i = 0; i < rockCount; i++) {
+   328→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 4);
+   329→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 4);
+   330→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   331→        const s = 0.4 + rng() * 1.3;
+   332→        const ry = rng() * Math.PI;
+   333→        q.setFromAxisAngle(up, ry);
+   334→        m.compose(
+   335→          new THREE.Vector3(lx, h + s * 0.3, lz),
+   336→          q,
+   337→          new THREE.Vector3(s, s * 0.7, s),
+   338→        );
+   339→        rocks.setMatrixAt(i, m);
+   340→        // Per-instance rock color variation: wider range — greys, warm browns,
+   341→        // cool slates, mossy greens. ~35% of rocks get moss.
+   342→        const rockVar = 0.65 + rng() * 0.40;
+   343→        const rockType = rng();
+   344→        if (rockType < 0.35) {
+   345→          // Mossy rock — greenish
+   346→          const moss = 0.15 + rng() * 0.20;
+   347→          rockColor.setRGB(rockVar * (0.75 + moss * 0.2), rockVar * (0.82 + moss * 0.4), rockVar * (0.78 + moss * 0.1));
+   348→        } else if (rockType < 0.55) {
+   349→          // Warm brown rock
+   350→          rockColor.setRGB(rockVar * 0.95, rockVar * 0.82, rockVar * 0.72);
+   351→        } else if (rockType < 0.75) {
+   352→          // Cool slate rock
+   353→          rockColor.setRGB(rockVar * 0.75, rockVar * 0.78, rockVar * 0.85);
+   354→        } else {
+   355→          // Standard grey
+   356→          rockColor.setRGB(rockVar * 0.85, rockVar * 0.86, rockVar * 0.88);
+   357→        }
+   358→        rocks.setColorAt(i, rockColor);
+   359→      }
+   360→      rocks.instanceMatrix.needsUpdate = true;
+   361→      if (rocks.instanceColor) rocks.instanceColor.needsUpdate = true;
+   362→      this.layers.push(rocks);
+   363→      this.group.add(rocks);
+   364→    }
+   365→
+   366→    // Tall rocks (standing stones) -------------------------------------
+   367→    if (tallRockCount > 0) {
+   368→      const tallRocks = new THREE.InstancedMesh(sharedRockTallGeo, materials.rock, tallRockCount);
+   369→      tallRocks.castShadow = tier.shadowCast;
+   370→      tallRocks.receiveShadow = true;
+   371→      for (let i = 0; i < tallRockCount; i++) {
+   372→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 4);
+   373→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 4);
+   374→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   375→        const s = 0.6 + rng() * 0.8;
+   376→        const ry = rng() * Math.PI;
+   377→        q.setFromAxisAngle(up, ry);
+   378→        m.compose(
+   379→          new THREE.Vector3(lx, h, lz),
+   380→          q,
+   381→          new THREE.Vector3(s, s * (0.9 + rng() * 0.5), s),
+   382→        );
+   383→        tallRocks.setMatrixAt(i, m);
+   384→      }
+   385→      tallRocks.instanceMatrix.needsUpdate = true;
+   386→      this.layers.push(tallRocks);
+   387→      this.group.add(tallRocks);
+   388→    }
+   389→
+   390→    // Flower stems + buds (5 colours) ----------------------------------
+   391→    if (flowerCount > 0) {
+   392→      const flowers = new THREE.InstancedMesh(sharedFlowerStemGeo, materials.flower, flowerCount);
+   393→      for (let i = 0; i < flowerCount; i++) {
+   394→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   395→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   396→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   397→        m.compose(
+   398→          new THREE.Vector3(lx, h, lz),
+   399→          new THREE.Quaternion(),
+   400→          new THREE.Vector3(1, 1, 1),
+   401→        );
+   402→        flowers.setMatrixAt(i, m);
+   403→      }
+   404→      flowers.instanceMatrix.needsUpdate = true;
+   405→      this.layers.push(flowers);
+   406→      this.group.add(flowers);
+   407→
+   408→      // Flower buds in 5 colours
+   409→      const budColors = [0xff5b6e, 0xffd23f, 0xff8c42, 0xb76e79, 0xf3a7b3];
+   410→      const perColor = Math.ceil(flowerCount / budColors.length);
+   411→      for (let c = 0; c < budColors.length; c++) {
+   412→        const mat = new THREE.MeshStandardMaterial({ color: budColors[c], roughness: 0.85, emissive: budColors[c], emissiveIntensity: 0.08 });
+   413→        const mesh = new THREE.InstancedMesh(sharedFlowerBudGeo, mat, perColor);
+   414→        for (let i = 0; i < perColor; i++) {
+   415→          const lx = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   416→          const lz = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   417→          const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   418→          m.compose(
+   419→            new THREE.Vector3(lx, h, lz),
+   420→            new THREE.Quaternion(),
+   421→            new THREE.Vector3(1, 1, 1),
+   422→          );
+   423→          mesh.setMatrixAt(i, m);
+   424→        }
+   425→        mesh.instanceMatrix.needsUpdate = true;
+   426→        this.layers.push(mesh);
+   427→        this.group.add(mesh);
+   428→      }
+   429→    }
+   430→
+   431→    // Trees (round canopy) ---------------------------------------------
+   432→    if (treeCount > 0) {
+   433→      const trunks = new THREE.InstancedMesh(sharedTrunkGeo, materials.trunk, treeCount);
+   434→      const canopy = new THREE.InstancedMesh(sharedCanopyGeo, materials.canopy, treeCount);
+   435→      trunks.castShadow = tier.shadowCast;
+   436→      trunks.receiveShadow = true;
+   437→      canopy.castShadow = tier.shadowCast;
+   438→      canopy.receiveShadow = true;
+   439→      // Pass 3 (Directive III): per-instance colour variation so trees don't
+   440→      // look identical. Each canopy gets a slightly different green tint.
+   441→      // instanceColor multiplies the material's base colour. Cost: one
+   442→      // extra instance attribute (vec3 per instance), no extra draw calls.
+   443→      const canopyColor = new THREE.Color();
+   444→      const trunkColor = new THREE.Color();
+   445→      for (let i = 0; i < treeCount; i++) {
+   446→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 6);
+   447→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 6);
+   448→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   449→        const s = 0.8 + rng() * 0.6;
+   450→        m.compose(
+   451→          new THREE.Vector3(lx, h, lz),
+   452→          new THREE.Quaternion(),
+   453→          new THREE.Vector3(s, s, s),
+   454→        );
+   455→        trunks.setMatrixAt(i, m);
+   456→        // Trunk color variation: slight brown tint differences
+   457→        const trunkTint = 0.85 + rng() * 0.20;
+   458→        trunkColor.setRGB(trunkTint, trunkTint * (0.92 + rng() * 0.08), trunkTint * (0.85 + rng() * 0.10));
+   459→        trunks.setColorAt(i, trunkColor);
+   460→
+   461→        m.compose(
+   462→          new THREE.Vector3(lx, h, lz),
+   463→          new THREE.Quaternion(),
+   464→          new THREE.Vector3(s * (0.9 + rng() * 0.4), s * (0.9 + rng() * 0.4), s * (0.9 + rng() * 0.4)),
+   465→        );
+   466→        canopy.setMatrixAt(i, m);
+   467→        // Per-instance colour variation: slight hue/saturation jitter
+   468→        const tint = 0.80 + rng() * 0.30;
+   469→        canopyColor.setRGB(tint * (0.85 + rng() * 0.15), tint, tint * (0.80 + rng() * 0.15));
+   470→        canopy.setColorAt(i, canopyColor);
+   471→      }
+   472→      trunks.instanceMatrix.needsUpdate = true;
+   473→      canopy.instanceMatrix.needsUpdate = true;
+   474→      if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
+   475→      if (canopy.instanceColor) canopy.instanceColor.needsUpdate = true;
+   476→      this.layers.push(trunks, canopy);
+   477→      this.group.add(trunks);
+   478→      this.group.add(canopy);
+   479→    }
+   480→
+   481→    // Pine trees --------------------------------------------------------
+   482→    if (pineCount > 0) {
+   483→      const pineTrunks = new THREE.InstancedMesh(sharedTrunkGeo, materials.trunk, pineCount);
+   484→      const pineCanopies = new THREE.InstancedMesh(sharedPineCanopyGeo, materials.pineCanopy, pineCount);
+   485→      pineTrunks.castShadow = tier.shadowCast;
+   486→      pineTrunks.receiveShadow = true;
+   487→      pineCanopies.castShadow = tier.shadowCast;
+   488→      pineCanopies.receiveShadow = true;
+   489→      const pineColor = new THREE.Color();
+   490→      const pineTrunkColor = new THREE.Color();
+   491→      for (let i = 0; i < pineCount; i++) {
+   492→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 6);
+   493→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 6);
+   494→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   495→        const s = 0.7 + rng() * 0.5;
+   496→        m.compose(
+   497→          new THREE.Vector3(lx, h, lz),
+   498→          new THREE.Quaternion(),
+   499→          new THREE.Vector3(s, s * 1.1, s),
+   500→        );
+   501→        pineTrunks.setMatrixAt(i, m);
+   502→        const trunkTint = 0.85 + rng() * 0.20;
+   503→        pineTrunkColor.setRGB(trunkTint, trunkTint * (0.92 + rng() * 0.08), trunkTint * (0.85 + rng() * 0.10));
+   504→        pineTrunks.setColorAt(i, pineTrunkColor);
+   505→
+   506→        m.compose(
+   507→          new THREE.Vector3(lx, h, lz),
+   508→          new THREE.Quaternion(),
+   509→          new THREE.Vector3(s, s, s),
+   510→        );
+   511→        pineCanopies.setMatrixAt(i, m);
+   512→        const tint = 0.80 + rng() * 0.25;
+   513→        pineColor.setRGB(tint * (0.80 + rng() * 0.15), tint, tint * (0.75 + rng() * 0.15));
+   514→        pineCanopies.setColorAt(i, pineColor);
+   515→      }
+   516→      pineTrunks.instanceMatrix.needsUpdate = true;
+   517→      pineCanopies.instanceMatrix.needsUpdate = true;
+   518→      if (pineTrunks.instanceColor) pineTrunks.instanceColor.needsUpdate = true;
+   519→      if (pineCanopies.instanceColor) pineCanopies.instanceColor.needsUpdate = true;
+   520→      this.layers.push(pineTrunks, pineCanopies);
+   521→      this.group.add(pineTrunks);
+   522→      this.group.add(pineCanopies);
+   523→    }
+   524→
+   525→    // Mushrooms ---------------------------------------------------------
+   526→    if (mushroomCount > 0) {
+   527→      const mushroomStems = new THREE.InstancedMesh(sharedMushroomStemGeo, materials.mushroomStem, mushroomCount);
+   528→      const mushroomCaps = new THREE.InstancedMesh(sharedMushroomCapGeo, materials.mushroomCap, mushroomCount);
+   529→      mushroomStems.castShadow = false;
+   530→      mushroomStems.receiveShadow = true;
+   531→      mushroomCaps.castShadow = false;
+   532→      mushroomCaps.receiveShadow = true;
+   533→      for (let i = 0; i < mushroomCount; i++) {
+   534→        const lx = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   535→        const lz = (rng() - 0.5) * (CHUNK_SIZE - 2);
+   536→        const h = heightAt(this.cx * CHUNK_SIZE + lx, this.cz * CHUNK_SIZE + lz);
+   537→        const s = 0.7 + rng() * 0.6;
+   538→        m.compose(
+   539→          new THREE.Vector3(lx, h, lz),
+   540→          new THREE.Quaternion(),
+   541→          new THREE.Vector3(s, s, s),
+   542→        );
+   543→        mushroomStems.setMatrixAt(i, m);
+   544→        mushroomCaps.setMatrixAt(i, m);
+   545→      }
+   546→      mushroomStems.instanceMatrix.needsUpdate = true;
+   547→      mushroomCaps.instanceMatrix.needsUpdate = true;
+   548→      this.layers.push(mushroomStems, mushroomCaps);
+   549→      this.group.add(mushroomStems);
+   550→      this.group.add(mushroomCaps);
+   551→    }
+   552→
+   553→    this.built = true;
+   554→  }
+   555→
+   556→  /** Pass 4: scan for waterfalls and add them to the chunk. Called after
+   557→   *  build() completes. Only runs if the chunk has steep height drops. */
+   558→  scanWaterfalls(noise: SimplexNoise, qualityTier: 'low' | 'medium' | 'high') {
+   559→    if (!this.tier) return;
+   560→    this.waterfalls = scanForWaterfalls(
+   561→      this.cx, this.cz, CHUNK_SIZE, noise, qualityTier, this.tier.level,
+   562→    );
+   563→    for (const wf of this.waterfalls) {
+   564→      this.group.add(wf.mesh);
+   565→    }
+   566→  }
+   567→
+   568→  /** Pass 4: advance waterfall time uniforms. Called once per frame. */
+   569→  updateWaterfalls(dt: number) {
+   570→    for (const wf of this.waterfalls) {
+   571→      advanceWaterfallTime(wf, dt);
+   572→    }
+   573→  }
+   574→
+   575→  dispose() {
+   576→    if (this.ground) {
+   577→      this.ground.geometry.dispose();
+   578→      (this.ground.material as THREE.Material).dispose();
+   579→      this.group.remove(this.ground);
+   580→      this.ground = undefined;
+   581→    }
+   582→    for (const layer of this.layers) {
+   583→      this.group.remove(layer);
+   584→    }
+   585→    this.layers.length = 0;
+   586→    // Pass 4: dispose waterfalls
+   587→    for (const wf of this.waterfalls) {
+   588→      wf.mesh.geometry.dispose();
+   589→      wf.material.dispose();
+   590→      this.group.remove(wf.mesh);
+   591→    }
+   592→    this.waterfalls.length = 0;
+   593→    this.built = false;
+   594→  }
+   595→}
+   596→
+   597→/* ------------------------------------------------------------------ *
+   598→ * TerrainMaterials — long-lived materials shared by every chunk      *
+   599→ *                                                                    *
+   600→ * Pass 2b upgrades:                                                  *
+   601→ *   - grass: now a wind-sway material (top of each tuft rustles)    *
+   602→ *   - canopy / pineCanopy: also wind-sway (whole canopy sways)      *
+   603→ *   - ground: now a ground-detail material (procedural normal       *
+   604→ *     ripple on top of the existing vertex displacement; heightAt()  *
+   605→ *     semantics unchanged)                                           *
+   606→ *   - pineCanopy, mushroomCap, mushroomStem: new material slots     *
+   607→ *     for the new decoration variety                                 *
+   608→ * ------------------------------------------------------------------ */
+   609→
+   610→export interface TerrainMaterials {
+   611→  ground: THREE.MeshStandardMaterial;
+   612→  grass: THREE.MeshStandardMaterial;
+   613→  rock: THREE.MeshStandardMaterial;
+   614→  flower: THREE.MeshStandardMaterial;
+   615→  trunk: THREE.MeshStandardMaterial;
+   616→  canopy: THREE.MeshStandardMaterial;
+   617→  // NEW (Pass 2b):
+   618→  pineCanopy: THREE.MeshStandardMaterial;
+   619→  mushroomCap: THREE.MeshStandardMaterial;
+   620→  mushroomStem: THREE.MeshStandardMaterial;
+   621→}
+   622→
+   623→/* ------------------------------------------------------------------ *
+   624→ * Terrain                                                            *
+   625→ * ------------------------------------------------------------------ */
+   626→
+   627→export class Terrain {
+   628→  readonly group = new THREE.Group();
+   629→  private chunks = new Map<string, Chunk>();
+   630→  private noise: SimplexNoise;
+   631→  private seed: number;
+   632→  private materials: TerrainMaterials;
+   633→  /** Whether LOD is enabled. Stored here so the chunk loader can pass it
+   634→   *  to getLodTier() without re-reading settings on every chunk build. */
+   635→  private lodEnabled = true;
+   636→  /** Quality tier — determines whether foliage translucency is applied. */
+   637→  private qualityTier: 'low' | 'medium' | 'high' = 'medium';
+   638→  /** Pass 4: whether waterfall generation is enabled. */
+   639→  private waterfallsEnabled = true;
+   640→
+   641→  constructor(seed: number, opts: { qualityTier?: 'low' | 'medium' | 'high' } = {}) {
+   642→    this.seed = seed >>> 0;
+   643→    this.noise = new SimplexNoise(this.seed);
+   644→    this.qualityTier = opts.qualityTier ?? 'medium';
+   645→
+   646→    // Helper: wrap a material in wind-sway + (optionally) foliage translucency.
+   647→    // At 'high' tier, canopy/pineCanopy get the subsurface translucency patch
+   648→    // on top of wind sway. At 'medium'/'low', just wind sway.
+   649→    const makeCanopyMat = (base: THREE.MeshStandardMaterial) => {
+   650→      const winded = createWindSwayMaterial(base);
+   651→      return this.qualityTier === 'high' ? createFoliageTranslucencyMaterial(winded) : winded;
+   652→    };
+   653→
+   654→    this.materials = {
+   655→      ground: createGroundDetailMaterial(new THREE.MeshStandardMaterial({
+   656→        vertexColors: true,
+   657→        roughness: 0.95,
+   658→        metalness: 0.0,
+   659→      })),
+   660→      grass: createWindSwayMaterial(new THREE.MeshStandardMaterial({
+   661→        color: 0x6aa84f,
+   662→        roughness: 0.85,
+   663→        side: THREE.DoubleSide,
+   664→        vertexColors: true, // pick up the height-gradient colors from organicGrassBend
+   665→      })),
+   666→      rock: new THREE.MeshStandardMaterial({
+   667→        color: 0x8a8d92,
+   668→        roughness: 0.92,
+   669→        flatShading: true,
+   670→        vertexColors: true, // per-instance color variation
+   671→      }),
+   672→      flower: new THREE.MeshStandardMaterial({
+   673→        color: 0x3c7a2c,
+   674→        roughness: 0.85,
+   675→      }),
+   676→      trunk: new THREE.MeshStandardMaterial({
+   677→        color: 0x5d3f1f,
+   678→        roughness: 0.92,
+   679→        vertexColors: true, // per-instance trunk color variation
+   680→      }),
+   681→      canopy: makeCanopyMat(new THREE.MeshStandardMaterial({
+   682→        color: 0x3f7a36,
+   683→        roughness: 0.85,
+   684→        flatShading: true,
+   685→      })),
+   686→      pineCanopy: makeCanopyMat(new THREE.MeshStandardMaterial({
+   687→        color: 0x2f5e2c,
+   688→        roughness: 0.85,
+   689→        flatShading: true,
+   690→      })),
+   691→      mushroomCap: new THREE.MeshStandardMaterial({
+   692→        color: 0xc0392b,
+   693→        roughness: 0.7,
+   694→        emissive: 0x3a0e08,
+   695→        emissiveIntensity: 0.15,
+   696→      }),
+   697→      mushroomStem: new THREE.MeshStandardMaterial({
+   698→        color: 0xf5ecd7,
+   699→        roughness: 0.85,
+   700→      }),
+   701→    };
+   702→  }
+   703→
+   704→  /** Update the LOD-enabled flag. Called by Game.setSettings(). */
+   705→  setLodEnabled(enabled: boolean) {
+   706→    this.lodEnabled = enabled;
+   707→    // Note: we do NOT rebuild existing chunks when this changes — the tier
+   708→    // is fixed at build time. The change takes effect on the next batch of
+   709→    // chunks loaded as the player walks. This is intentional: rebuilding
+   710→    // all chunks on a settings toggle would cause a visible hitch.
+   711→  }
+   712→
+   713→  /** Pass 4: update the waterfalls-enabled flag. Called by Game.setSettings(). */
+   714→  setWaterfallsEnabled(enabled: boolean) {
+   715→    this.waterfallsEnabled = enabled;
+   716→  }
+   717→
+   718→  /**
+   719→   * Update which chunks are loaded based on the player's current position.
+   720→   * Returns the number of chunks loaded/unloaded this tick (for stats).
+   721→   */
+   722→  update(playerX: number, playerZ: number, renderDistance: number): { loaded: number; unloaded: number } {
+   723→    const pcx = Math.floor(playerX / CHUNK_SIZE);
+   724→    const pcz = Math.floor(playerZ / CHUNK_SIZE);
+   725→    let loaded = 0;
+   726→    let unloaded = 0;
+   727→
+   728→    // Load chunks in the player's surrounding square
+   729→    for (let dz = -renderDistance; dz <= renderDistance; dz++) {
+   730→      for (let dx = -renderDistance; dx <= renderDistance; dx++) {
+   731→        const cx = pcx + dx;
+   732→        const cz = pcz + dz;
+   733→        const key = `${cx},${cz}`;
+   734→        if (!this.chunks.has(key)) {
+   735→          // Soft cap on chunk count — drop the farthest chunk if exceeded
+   736→          if (this.chunks.size >= MAX_CHUNKS) {
+   737→            this.dropFarthestChunk(pcx, pcz);
+   738→          }
+   739→          // Pass 2 (LOD): pick the tier based on this chunk's distance from
+   740→          // the player's current chunk. The tier is fixed for the chunk's
+   741→          // lifetime — no per-frame swapping.
+   742→          const dist = chunkDistance(pcx, pcz, cx, cz);
+   743→          const tier = getLodTier(dist, this.lodEnabled);
+   744→          const chunk = new Chunk(cx, cz);
+   745→          chunk.build(this.noise, this.seed, this.materials, tier);
+   746→          // Pass 4: scan for waterfalls after the chunk is built. Gated by
+   747→          // the waterfalls setting. Most chunks have no waterfalls (flat
+   748→          // terrain); the scan is cheap (a few height samples).
+   749→          if (this.waterfallsEnabled) {
+   750→            chunk.scanWaterfalls(this.noise, this.qualityTier);
+   751→          }
+   752→          this.chunks.set(key, chunk);
+   753→          this.group.add(chunk.group);
+   754→          loaded++;
+   755→        }
+   756→      }
+   757→    }
+   758→
+   759→    // Unload chunks outside the (renderDistance + 1) ring
+   760→    const cull = renderDistance + 1;
+   761→    for (const [key, chunk] of this.chunks) {
+   762→      if (Math.abs(chunk.cx - pcx) > cull || Math.abs(chunk.cz - pcz) > cull) {
+   763→        chunk.dispose();
+   764→        this.group.remove(chunk.group);
+   765→        this.chunks.delete(key);
+   766→        unloaded++;
+   767→      }
+   768→    }
+   769→
+   770→    return { loaded, unloaded };
+   771→  }
+   772→
+   773→  private dropFarthestChunk(pcx: number, pcz: number) {
+   774→    let farthestKey: string | null = null;
+   775→    let farthestDist = -1;
+   776→    for (const [key, chunk] of this.chunks) {
+   777→      const d = (chunk.cx - pcx) ** 2 + (chunk.cz - pcz) ** 2;
+   778→      if (d > farthestDist) {
+   779→        farthestDist = d;
+   780→        farthestKey = key;
+   781→      }
+   782→    }
+   783→    if (farthestKey) {
+   784→      const chunk = this.chunks.get(farthestKey)!;
+   785→      chunk.dispose();
+   786→      this.group.remove(chunk.group);
+   787→      this.chunks.delete(farthestKey);
+   788→    }
+   789→  }
+   790→
+   791→  /**
+   792→   * Sample the terrain elevation at any world XZ. Used by the player
+   793→   * controller to keep the camera glued to the rolling hills.
+   794→   */
+   795→  heightAt(worldX: number, worldZ: number): number {
+   796→    return this.noise.fbm2D(worldX * 0.012, worldZ * 0.012, 4, 2, 0.5) * 0.7;
+   797→  }
+   798→
+   799→  /** Total chunks currently loaded. */
+   800→  chunkCount(): number {
+   801→    return this.chunks.size;
+   802→  }
+   803→
+   804→  /**
+   805→   * Returns the LOD tier distribution (how many chunks are at each tier)
+   806→   * for the debug perf readout. Cost: one Map iteration, called only when
+   807→   * debugPerf is on.
+   808→   */
+   809→  getLodDistribution(): { near: number; mid: number; far: number } {
+   810→    const dist = { near: 0, mid: 0, far: 0 };
+   811→    for (const chunk of this.chunks.values()) {
+   812→      if (chunk.tier?.level === 'near') dist.near++;
+   813→      else if (chunk.tier?.level === 'mid') dist.mid++;
+   814→      else dist.far++;
+   815→    }
+   816→    return dist;
+   817→  }
+   818→
+   819→  /**
+   820→   * Returns the list of materials that carry a uWindTime uniform (so the
+   821→   * Game loop can advance it once per frame). Cost: a small array allocation,
+   822→   * called only on settings change — not per-frame.
+   823→   */
+   824→  getWindMaterials(): THREE.Material[] {
+   825→    return [this.materials.grass, this.materials.canopy, this.materials.pineCanopy];
+   826→  }
+   827→
+   828→  /**
+   829→   * Returns the list of materials that carry a uSunDir uniform (foliage
+   830→   * translucency). Empty unless qualityTier is 'high'. Game.tick() updates
+   831→   * these once per frame so the backlit glow tracks the actual sun position.
+   832→   */
+   833→  getFoliageMaterials(): THREE.Material[] {
+   834→    if (this.qualityTier !== 'high') return [];
+   835→    return [this.materials.canopy, this.materials.pineCanopy];
+   836→  }
+   837→
+   838→  /**
+   839→   * Pass 4: advance waterfall time uniforms on every chunk. Called once
+   840→   * per frame by Game.tick(). Cost: proportional to the number of active
+   841→   * waterfalls (typically 0-10 across all chunks). Most chunks have 0
+   842→   * waterfalls, so this is usually a no-op length-0 loop.
+   843→   */
+   844→  updateWaterfalls(dt: number) {
+   845→    for (const chunk of this.chunks.values()) {
+   846→      chunk.updateWaterfalls(dt);
+   847→    }
+   848→  }
+   849→
+   850→  dispose() {
+   851→    for (const [, chunk] of this.chunks) {
+   852→      chunk.dispose();
+   853→      this.group.remove(chunk.group);
+   854→    }
+   855→    this.chunks.clear();
+   856→    Object.values(this.materials).forEach(m => m.dispose());
+   857→  }
+   858→}
+   859→

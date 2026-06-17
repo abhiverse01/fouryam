@@ -1,0 +1,28 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "content": "A. The ground is COMPLETELY FLAT — solid green with no vertical elements at all, no spikes, no blades, no tufts. The green ground color itself appears perfectly uniform, with no visible patches, noise, or ripple. There are no small thin vertical lines or spikes sticking up from the green ground surface.",
+        "role": "assistant"
+      }
+    }
+  ],
+  "created": 1781677422,
+  "id": "20260617142340a7a86593216345e7",
+  "model": "glm-4.6v",
+  "object": "chat.completion",
+  "request_id": "20260617142340a7a86593216345e7",
+  "usage": {
+    "completion_tokens": 68,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "prompt_tokens": 1182,
+    "prompt_tokens_details": {
+      "cached_tokens": 5
+    },
+    "total_tokens": 1250
+  }
+}
